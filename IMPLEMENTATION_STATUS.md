@@ -16,11 +16,11 @@ Rum is a working research compiler with a Rust-compatible language core. It is n
 
 ## Verified runs
 
-- Apple M1 Max, macOS 27.2.1, stable Rust 1.101.0 and Apple Clang 21.0.0. An independent test worker ran scripts/test.sh. Formatting, Clippy with denied warnings, release build, 30 debug and 30 release tests passed. The 30 cases comprise 11 contract tests, 6 Barrel tests, 6 LSP tests and 7 integration tests. The integration tests include 16 negative compiler cases and 5,000 deterministic parser inputs. The same tests run in two profiles.
+- Apple M1 Max, macOS 27.2.1, stable Rust 1.101.0 and Apple Clang 21.0.0. An independent test worker ran scripts/test.sh. Formatting, Clippy with denied warnings, release build, 32 debug and 32 release tests passed. The 32 cases comprise 11 contract tests, one cache eligibility test, 6 Barrel tests, 6 LSP tests and 8 integration tests. The integration tests include 16 negative compiler cases and 5,000 deterministic parser inputs. The same tests run in two profiles.
 - Six runtime tests passed. The separate REQUIRE_METAL=1 run exercised hardware including 30 CPU/Metal comparisons. A generated Rum binary ran on Metal. C caller instrumentation with AddressSanitizer and UndefinedBehaviorSanitizer passed. This did not instrument Rust code.
 - Offline bootstrap installed rum, rumc, barrel and rum-lsp. A fresh application printed Hello from Rum! The package regression compiled a local dependency, detected changed content and refused an invalid budget. Git fetch used a local repository. Remote HTTPS package fetch remains untested.
 - [GitHub Actions](https://github.com/virajshoor/rum/actions/runs/52099864335) passed the test jobs on macOS and Ubuntu. Linux ARM64, Linux x86-64, RISC-V and WebAssembly objects were also emitted on the Mac. Only CI exercised Linux execution. Windows and embedded execution remain unverified.
-- [Benchmark data](BENCHMARKS.md) includes all 12 numerical comparisons, CLI timings and binary sizes. The [hardware report](HARDWARE_BACKENDS.md) covers workload-dependent GPU cost, transfer time included, and precision differences.
+- [Benchmark data](BENCHMARKS.md) includes all 12 numerical comparisons, CLI timings and binary sizes. [Peer measurements](benchmarks/peers/README.md) found faster warm unchanged checks with the opt-in cache, larger binaries than Blood and mixed execution times. No overall superiority is established. The [hardware report](HARDWARE_BACKENDS.md) covers workload-dependent GPU cost, transfer time included, and precision differences.
 
 ## Known limitations
 

@@ -54,6 +54,14 @@ rum run examples/simd.rum --profile performance --target native
 
 The checksum prints 308. Its heap bound is zero, and the number of iterations depends on the input. The report distinguishes those facts. A direct call to an unverified allocator fails compilation inside this function.
 
+For faster repeated checks of unchanged standalone files, try the [optional check cache](ARCHITECTURE.md#optional-check-cache) with a pinned toolchain.
+
+```sh
+RUM_RUSTC="$(rustup which rustc)" rum check examples/hello.rum
+```
+
+See [the peer benchmarks](benchmarks/peers/README.md) for timings against Blood and a Zerolang-verified function.
+
 ## Explore
 
 | Topic | Guide |

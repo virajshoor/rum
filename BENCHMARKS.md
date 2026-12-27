@@ -29,4 +29,4 @@ After two warmups, 11 release CLI launches gave median (sample SD) of 3.22 (0.30
 
 For 1 MiB of repeating bytes, 21 in-process samples after two warmups measured the portable checksum at 112.291 µs median (99.333–119.959) and dispatched NEON at 44.542 µs (44.334–45.250). Both produced 133693440. See [CPU and Metal results](HARDWARE_BACKENDS.md) for transfer-inclusive measurements and the limitations of comparing a recursive evaluator with a compiled shader.
 
-Zig and Blood were unavailable. Zerolang uses a different execution model. Sorting, hash maps, allocator, JSON, file processing, multithreaded comparisons, per-kernel peak RSS and controlled cold builds remain unmeasured.
+The [follow-up comparison](benchmarks/peers/README.md) measures Blood on two workloads and a verified Zerolang leaf with a C driver on one. Zig was unavailable. Sorting, hash maps, allocator, JSON, file processing, multithreaded comparisons, per-kernel peak RSS and controlled cold builds remain unmeasured.

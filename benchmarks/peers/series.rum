@@ -1,0 +1,10 @@
+fn series(n: u64) -> u64 {
+    let mut x = 42u64;
+    for i in 0..n {
+        x = x.wrapping_mul(3) ^ i;
+    }
+    x
+}
+fn main() {
+    println!("{}", series(50_000_000));
+}

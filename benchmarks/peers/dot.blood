@@ -1,0 +1,22 @@
+namespace dot
+pub fn dot() -> f64 {
+    let a: Vec<f64> = Vec.filled(2000000, 0.0)
+    let b: Vec<f64> = Vec.filled(2000000, 0.0)
+    for i in 0..2000000 {
+        a[i] = (i % 997).to_f64() * 0.001 + 0.5
+        b[i] = (i % 991).to_f64() * 0.001 - 0.25
+    }
+    let total: f64 = 0.0
+    for r in 0..50 {
+        let s: f64 = 0.0
+        for i in 0..2000000 {
+            s = s + a[i] * b[i]
+        }
+        total = total + s * 0.000000001
+        a[r] = a[r] + 0.000001
+    }
+    total
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("checksum: ${dot()}\n")?
+}

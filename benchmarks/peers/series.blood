@@ -1,0 +1,10 @@
+namespace series
+pub fn series(n: u64) -> u64 {
+    loop (i: u64 = 0, x: u64 = 42) {
+        if i >= n { break x }
+        else { continue(i + 1, x.wrapping_mul(3) ^ i) }
+    }
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${series(50000000)}\n")?
+}
