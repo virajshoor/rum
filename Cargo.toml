@@ -1,0 +1,27 @@
+[package]
+name="rum-toolchain"
+version="0.1.0"
+edition="2021"
+license="Apache-2.0"
+default-run="rum"
+[lib]
+name="rum_compiler"
+path="compiler/lib.rs"
+[[bin]]
+name="rum"
+path="cli/main.rs"
+[[bin]]
+name="rumc"
+path="cli/rumc.rs"
+[[bin]]
+name="barrel"
+path="barrel/main.rs"
+[dependencies]
+syn={version="2", features=["full","visit","extra-traits"]}
+proc-macro2={version="1",features=["span-locations"]}
+quote="1"
+serde_json="1"
+serde={version="1",features=["derive"]}
+semver="1"
+sha2="0.10"
+toml="0.8"
