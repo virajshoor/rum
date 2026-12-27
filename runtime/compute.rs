@@ -92,12 +92,12 @@ impl Expr<'_> {
 // least (live - 1) binary ancestors, so 3 * live - 1 <= 63 => live <= 21.
 const MAX_OPS: usize = 62;
 const MAX_SCRATCH: usize = 20;
-// Measured winner among 64/128/256 on Apple M1 Max (benchmarks/compute02.rs):
-// cuts 1M-lane DAG time by ~18-24% vs TILE=64 while keeping typical 0-4 row
-// working sets (<= 4 KiB) hot in L1 and worst-case 20 rows at 20 KiB.
-const TILE: usize = 256;
+// Measured winner among 64/128/256/512 on Apple M1 Max (benchmarks/compute02.rs):
+// avoids LLVM full-unroll code bloat while keeping 0-4 scratch rows (<= 8 KiB)
+// hot in L1 and cutting outer tile-dispatch overhead in half vs TILE=256.
+const TILE: usize = 512;
 // Compact scratch row width for short slices (n <= 64) to avoid zeroing
-// unused 256-lane rows when no full TILE chunk executes.
+// unused TILE-lane rows when no full TILE chunk executes.
 const SMALL_TILE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,15 @@ enum Op {
     Add,
     Sub,
     Mul,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstKind {
+    Single(Op),
+    /// `op2(op1(a, b), c)`
+    FusedL(Op, Op),
+    /// `op2(c, op1(a, b))`
+    FusedR(Op, Op),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +133,14 @@ struct DagNode {
 }
 
 #[derive(Clone, Copy)]
+struct FusedDagNode {
+    kind: InstKind,
+    a: DagVal,
+    b: DagVal,
+    c: DagVal,
+}
+
+#[derive(Clone, Copy)]
 enum SlotVal {
     A,
     B,
@@ -133,10 +150,11 @@ enum SlotVal {
 
 #[derive(Clone, Copy)]
 struct Inst {
-    op: Op,
+    kind: InstKind,
     dst: u8,
-    lhs: SlotVal,
-    rhs: SlotVal,
+    a: SlotVal,
+    b: SlotVal,
+    c: SlotVal,
 }
 
 struct Plan {
@@ -144,6 +162,108 @@ struct Plan {
     len: usize,
     // Number of scratch rows needed (excluding slot 0, which aliases `out`).
     scratch_rows: usize,
+}
+
+fn is_vec_dag(v: DagVal) -> bool {
+    !matches!(v, DagVal::Const(_))
+}
+
+fn allocate_slots(ops: &[FusedDagNode]) -> Option<Plan> {
+    let len = ops.len();
+    let mut last_use = [0usize; MAX_OPS];
+    for (i, node) in ops.iter().enumerate() {
+        if let DagVal::Node(j) = node.a {
+            last_use[j as usize] = i;
+        }
+        if node.kind != InstKind::Single(Op::Neg) {
+            if let DagVal::Node(j) = node.b {
+                last_use[j as usize] = i;
+            }
+        }
+        if !matches!(node.kind, InstKind::Single(_)) {
+            if let DagVal::Node(j) = node.c {
+                last_use[j as usize] = i;
+            }
+        }
+    }
+
+    let mut insts = [Inst {
+        kind: InstKind::Single(Op::Add),
+        dst: 0,
+        a: SlotVal::A,
+        b: SlotVal::A,
+        c: SlotVal::A,
+    }; MAX_OPS];
+    let mut val_slot = [0u8; MAX_OPS];
+    let mut in_use = 0u32;
+    let mut max_slots = 0usize;
+
+    let map_val = |v: DagVal, val_slot: &[u8; MAX_OPS]| match v {
+        DagVal::A => SlotVal::A,
+        DagVal::B => SlotVal::B,
+        DagVal::Const(bits) => SlotVal::Const(bits),
+        DagVal::Node(j) => SlotVal::Slot(val_slot[j as usize]),
+    };
+
+    for i in 0..len {
+        let node = ops[i];
+        let a = map_val(node.a, &val_slot);
+        let b = map_val(node.b, &val_slot);
+        let c = map_val(node.c, &val_slot);
+        let dst = if i + 1 == len {
+            0
+        } else {
+            let dead = |v: DagVal, active: bool| -> Option<u8> {
+                if !active {
+                    return None;
+                }
+                match v {
+                    DagVal::Node(j) if last_use[j as usize] == i => Some(val_slot[j as usize]),
+                    _ => None,
+                }
+            };
+            let d0 = dead(node.a, true);
+            let d1 = dead(node.b, node.kind != InstKind::Single(Op::Neg));
+            let d2 = dead(node.c, !matches!(node.kind, InstKind::Single(_)));
+            let slot = if d0 == Some(0) || d1 == Some(0) || d2 == Some(0) || (in_use & 1) == 0 {
+                0
+            } else if let Some(s) = d0.or(d1).or(d2) {
+                s
+            } else {
+                (!in_use).trailing_zeros() as u8
+            };
+            if let Some(s) = d0 {
+                in_use &= !(1u32 << s);
+            }
+            if let Some(s) = d1 {
+                in_use &= !(1u32 << s);
+            }
+            if let Some(s) = d2 {
+                in_use &= !(1u32 << s);
+            }
+            in_use |= 1u32 << slot;
+            val_slot[i] = slot;
+            max_slots = max_slots.max((slot as usize) + 1);
+            slot
+        };
+        insts[i] = Inst {
+            kind: node.kind,
+            dst,
+            a,
+            b,
+            c,
+        };
+    }
+
+    let scratch_rows = max_slots.saturating_sub(1);
+    if scratch_rows > MAX_SCRATCH {
+        return None;
+    }
+    Some(Plan {
+        insts,
+        len,
+        scratch_rows,
+    })
 }
 
 fn schedule(expr: Expr<'_>) -> Plan {
@@ -193,81 +313,134 @@ fn schedule(expr: Expr<'_>) -> Plan {
 
     lower(expr, &mut nodes, &mut len);
 
-    let mut last_use = [0usize; MAX_OPS];
-    for (i, node) in nodes[..len].iter().enumerate() {
+    // Count exact SSA uses so single-use binary producers can fuse into
+    // their consumer without duplicating work or breaking IEEE-754 rounding.
+    let mut uses = [0u8; MAX_OPS];
+    for node in &nodes[..len] {
         if let DagVal::Node(j) = node.lhs {
-            last_use[j as usize] = i;
+            uses[j as usize] = uses[j as usize].saturating_add(1);
         }
-        if let DagVal::Node(j) = node.rhs {
-            last_use[j as usize] = i;
+        if node.op != Op::Neg {
+            if let DagVal::Node(j) = node.rhs {
+                uses[j as usize] = uses[j as usize].saturating_add(1);
+            }
         }
     }
+    if len > 0 {
+        uses[len - 1] = uses[len - 1].saturating_add(1);
+    }
 
-    let mut insts = [Inst {
-        op: Op::Add,
-        dst: 0,
-        lhs: SlotVal::A,
-        rhs: SlotVal::A,
+    let mut raw_fused = [FusedDagNode {
+        kind: InstKind::Single(Op::Add),
+        a: DagVal::A,
+        b: DagVal::A,
+        c: DagVal::A,
     }; MAX_OPS];
-    let mut val_slot = [0u8; MAX_OPS];
-    let mut in_use = 0u32;
-    let mut max_slots = 0usize;
-
-    let map_val = |v: DagVal, val_slot: &[u8; MAX_OPS]| match v {
-        DagVal::A => SlotVal::A,
-        DagVal::B => SlotVal::B,
-        DagVal::Const(bits) => SlotVal::Const(bits),
-        DagVal::Node(j) => SlotVal::Slot(val_slot[j as usize]),
-    };
+    let mut absorbed = [false; MAX_OPS];
+    let mut is_fused = [false; MAX_OPS];
 
     for i in 0..len {
         let node = nodes[i];
-        let lhs = map_val(node.lhs, &val_slot);
-        let rhs = map_val(node.rhs, &val_slot);
-        let dst = if i + 1 == len {
-            0
-        } else {
-            let l_dead = match node.lhs {
-                DagVal::Node(j) if last_use[j as usize] == i => Some(val_slot[j as usize]),
-                _ => None,
-            };
-            let r_dead = match node.rhs {
-                DagVal::Node(j) if last_use[j as usize] == i => Some(val_slot[j as usize]),
-                _ => None,
-            };
-            let slot = if l_dead == Some(0) || r_dead == Some(0) || (in_use & 1) == 0 {
-                0
-            } else if let Some(s) = l_dead.or(r_dead) {
-                s
-            } else {
-                (!in_use).trailing_zeros() as u8
-            };
-            if let Some(s) = l_dead {
-                in_use &= !(1u32 << s);
-            }
-            if let Some(s) = r_dead {
-                in_use &= !(1u32 << s);
-            }
-            in_use |= 1u32 << slot;
-            val_slot[i] = slot;
-            max_slots = max_slots.max((slot as usize) + 1);
-            slot
+        let mut entry = FusedDagNode {
+            kind: InstKind::Single(node.op),
+            a: node.lhs,
+            b: node.rhs,
+            c: DagVal::A,
         };
-        insts[i] = Inst {
-            op: node.op,
-            dst,
-            lhs,
-            rhs,
-        };
+        if node.op != Op::Neg {
+            let can_fuse = |v: DagVal,
+                            other: DagVal,
+                            nodes: &[DagNode; MAX_OPS],
+                            uses: &[u8; MAX_OPS],
+                            is_fused: &[bool; MAX_OPS]|
+             -> Option<usize> {
+                if !is_vec_dag(other) {
+                    return None;
+                }
+                if let DagVal::Node(j) = v {
+                    let ji = j as usize;
+                    let prod = nodes[ji];
+                    if prod.op != Op::Neg
+                        && uses[ji] == 1
+                        && !is_fused[ji]
+                        && is_vec_dag(prod.lhs)
+                        && is_vec_dag(prod.rhs)
+                    {
+                        return Some(ji);
+                    }
+                }
+                None
+            };
+            if let Some(ji) = can_fuse(node.lhs, node.rhs, &nodes, &uses, &is_fused) {
+                let prod = nodes[ji];
+                absorbed[ji] = true;
+                is_fused[i] = true;
+                entry = FusedDagNode {
+                    kind: InstKind::FusedL(prod.op, node.op),
+                    a: prod.lhs,
+                    b: prod.rhs,
+                    c: node.rhs,
+                };
+            } else if let Some(ji) = can_fuse(node.rhs, node.lhs, &nodes, &uses, &is_fused) {
+                let prod = nodes[ji];
+                absorbed[ji] = true;
+                is_fused[i] = true;
+                entry = FusedDagNode {
+                    kind: InstKind::FusedR(prod.op, node.op),
+                    a: prod.lhs,
+                    b: prod.rhs,
+                    c: node.lhs,
+                };
+            }
+        }
+        raw_fused[i] = entry;
     }
 
-    let scratch_rows = max_slots.saturating_sub(1);
-    debug_assert!(scratch_rows <= MAX_SCRATCH);
-    Plan {
-        insts,
-        len,
-        scratch_rows,
+    let mut compact = [FusedDagNode {
+        kind: InstKind::Single(Op::Add),
+        a: DagVal::A,
+        b: DagVal::A,
+        c: DagVal::A,
+    }; MAX_OPS];
+    let mut remap = [0u8; MAX_OPS];
+    let mut flen = 0usize;
+    let remap_val = |v: DagVal, remap: &[u8; MAX_OPS]| match v {
+        DagVal::Node(j) => DagVal::Node(remap[j as usize]),
+        other => other,
+    };
+    for i in 0..len {
+        if absorbed[i] {
+            continue;
+        }
+        let mut entry = raw_fused[i];
+        entry.a = remap_val(entry.a, &remap);
+        entry.b = remap_val(entry.b, &remap);
+        entry.c = remap_val(entry.c, &remap);
+        remap[i] = flen as u8;
+        compact[flen] = entry;
+        flen += 1;
     }
+
+    if let Some(plan) = allocate_slots(&compact[..flen]) {
+        return plan;
+    }
+
+    // Fallback to unfused schedule if fusion ever exceeds MAX_SCRATCH.
+    let mut unfused = [FusedDagNode {
+        kind: InstKind::Single(Op::Add),
+        a: DagVal::A,
+        b: DagVal::A,
+        c: DagVal::A,
+    }; MAX_OPS];
+    for i in 0..len {
+        unfused[i] = FusedDagNode {
+            kind: InstKind::Single(nodes[i].op),
+            a: nodes[i].lhs,
+            b: nodes[i].rhs,
+            c: DagVal::A,
+        };
+    }
+    allocate_slots(&unfused[..len]).expect("unfused schedule fits within MAX_SCRATCH")
 }
 
 #[derive(Clone, Copy)]
@@ -299,6 +472,7 @@ macro_rules! for_bin_op {
     };
 }
 
+#[inline(never)]
 fn eval_tile_bin_disjoint(
     op: Op,
     dst: &mut [f32; TILE],
@@ -372,6 +546,7 @@ fn eval_tile_bin_disjoint(
     }
 }
 
+#[inline(never)]
 fn eval_tile_bin_self_l(op: Op, dst: &mut [f32; TILE], rhs: ValRef<'_, [f32; TILE]>) {
     match rhs {
         ValRef::Vec(r) => match op {
@@ -413,6 +588,7 @@ fn eval_tile_bin_self_l(op: Op, dst: &mut [f32; TILE], rhs: ValRef<'_, [f32; TIL
     }
 }
 
+#[inline(never)]
 fn eval_tile_bin_self_r(op: Op, dst: &mut [f32; TILE], lhs: ValRef<'_, [f32; TILE]>) {
     match lhs {
         ValRef::Vec(l) => match op {
@@ -454,6 +630,7 @@ fn eval_tile_bin_self_r(op: Op, dst: &mut [f32; TILE], lhs: ValRef<'_, [f32; TIL
     }
 }
 
+#[inline(never)]
 fn eval_tile_bin_self_both(op: Op, dst: &mut [f32; TILE]) {
     match op {
         Op::Add => {
@@ -496,6 +673,224 @@ fn resolve_tile<'a>(
     }
 }
 
+macro_rules! for_fused_ops {
+    ($op1:expr, $op2:expr, |$f1:ident, $f2:ident| $body:expr) => {
+        match ($op1, $op2) {
+            (Op::Add, Op::Add) => {
+                let $f1 = |x: f32, y: f32| x + y;
+                let $f2 = |x: f32, y: f32| x + y;
+                $body
+            }
+            (Op::Add, Op::Sub) => {
+                let $f1 = |x: f32, y: f32| x + y;
+                let $f2 = |x: f32, y: f32| x - y;
+                $body
+            }
+            (Op::Add, Op::Mul) => {
+                let $f1 = |x: f32, y: f32| x + y;
+                let $f2 = |x: f32, y: f32| x * y;
+                $body
+            }
+            (Op::Sub, Op::Add) => {
+                let $f1 = |x: f32, y: f32| x - y;
+                let $f2 = |x: f32, y: f32| x + y;
+                $body
+            }
+            (Op::Sub, Op::Sub) => {
+                let $f1 = |x: f32, y: f32| x - y;
+                let $f2 = |x: f32, y: f32| x - y;
+                $body
+            }
+            (Op::Sub, Op::Mul) => {
+                let $f1 = |x: f32, y: f32| x - y;
+                let $f2 = |x: f32, y: f32| x * y;
+                $body
+            }
+            (Op::Mul, Op::Add) => {
+                let $f1 = |x: f32, y: f32| x * y;
+                let $f2 = |x: f32, y: f32| x + y;
+                $body
+            }
+            (Op::Mul, Op::Sub) => {
+                let $f1 = |x: f32, y: f32| x * y;
+                let $f2 = |x: f32, y: f32| x - y;
+                $body
+            }
+            (Op::Mul, Op::Mul) => {
+                let $f1 = |x: f32, y: f32| x * y;
+                let $f2 = |x: f32, y: f32| x * y;
+                $body
+            }
+            _ => unreachable!(),
+        }
+    };
+}
+
+#[inline]
+fn resolve_tile_vec<'a>(
+    v: SlotVal,
+    dst: u8,
+    x: &'a [f32; TILE],
+    y: &'a [f32; TILE],
+    out_ro: Option<&'a [f32; TILE]>,
+    before: &'a [[f32; TILE]],
+    after: &'a [[f32; TILE]],
+    saved: &'a [f32; TILE],
+) -> &'a [f32; TILE] {
+    match v {
+        SlotVal::A => x,
+        SlotVal::B => y,
+        SlotVal::Slot(s) if s == dst => saved,
+        SlotVal::Slot(0) => out_ro.unwrap(),
+        SlotVal::Slot(s) if dst == 0 => &after[s as usize - 1],
+        SlotVal::Slot(s) if s < dst => &before[s as usize - 1],
+        SlotVal::Slot(s) => &after[(s - dst - 1) as usize],
+        SlotVal::Const(_) => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn eval_tile_fused_l_vvv(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    a: &[f32; TILE],
+    b: &[f32; TILE],
+    c: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(f1(a[k], b[k]), c[k]);
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_l_dvv(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    b: &[f32; TILE],
+    c: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(f1(dst[k], b[k]), c[k]);
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_l_vdv(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    a: &[f32; TILE],
+    c: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(f1(a[k], dst[k]), c[k]);
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_l_vvd(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    a: &[f32; TILE],
+    b: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(f1(a[k], b[k]), dst[k]);
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_l_ddv(op1: Op, op2: Op, dst: &mut [f32; TILE], c: &[f32; TILE]) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            let x = dst[k];
+            dst[k] = f2(f1(x, x), c[k]);
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_l_ddd(op1: Op, op2: Op, dst: &mut [f32; TILE]) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            let x = dst[k];
+            dst[k] = f2(f1(x, x), x);
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_r_vvv(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    a: &[f32; TILE],
+    b: &[f32; TILE],
+    c: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(c[k], f1(a[k], b[k]));
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_r_dvv(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    b: &[f32; TILE],
+    c: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(c[k], f1(dst[k], b[k]));
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_r_vdv(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    a: &[f32; TILE],
+    c: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(c[k], f1(a[k], dst[k]));
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_tile_fused_r_vvd(
+    op1: Op,
+    op2: Op,
+    dst: &mut [f32; TILE],
+    a: &[f32; TILE],
+    b: &[f32; TILE],
+) {
+    for_fused_ops!(op1, op2, |f1, f2| {
+        for k in 0..TILE {
+            dst[k] = f2(dst[k], f1(a[k], b[k]));
+        }
+    });
+}
+
 fn eval_inst_tile(
     inst: Inst,
     x: &[f32; TILE],
@@ -504,8 +899,8 @@ fn eval_inst_tile(
     rows: &mut [[f32; TILE]],
 ) {
     let dst = inst.dst;
-    let l_is_dst = matches!(inst.lhs, SlotVal::Slot(s) if s == dst);
-    let r_is_dst = matches!(inst.rhs, SlotVal::Slot(s) if s == dst);
+    let a_is_dst = matches!(inst.a, SlotVal::Slot(s) if s == dst);
+    let b_is_dst = matches!(inst.b, SlotVal::Slot(s) if s == dst);
     let (target, before, after, out_ro): (
         &mut [f32; TILE],
         &[[f32; TILE]],
@@ -519,33 +914,112 @@ fn eval_inst_tile(
         let (target, after) = mid.split_first_mut().unwrap();
         (target, before, after, Some(out))
     };
-    if inst.op == Op::Neg {
-        if l_is_dst {
-            for v in target.iter_mut() {
-                *v = -*v;
-            }
-        } else {
-            match resolve_tile(inst.lhs, dst, x, y, out_ro, before, after) {
-                ValRef::Vec(src) => {
-                    for k in 0..TILE {
-                        target[k] = -src[k];
-                    }
+
+    match inst.kind {
+        InstKind::Single(Op::Neg) => {
+            if a_is_dst {
+                for v in target.iter_mut() {
+                    *v = -*v;
                 }
-                ValRef::Scalar(c) => target.fill(-c),
+            } else {
+                match resolve_tile(inst.a, dst, x, y, out_ro, before, after) {
+                    ValRef::Vec(src) => {
+                        for k in 0..TILE {
+                            target[k] = -src[k];
+                        }
+                    }
+                    ValRef::Scalar(c) => target.fill(-c),
+                }
             }
         }
-    } else if l_is_dst && r_is_dst {
-        eval_tile_bin_self_both(inst.op, target);
-    } else if l_is_dst {
-        let r = resolve_tile(inst.rhs, dst, x, y, out_ro, before, after);
-        eval_tile_bin_self_l(inst.op, target, r);
-    } else if r_is_dst {
-        let l = resolve_tile(inst.lhs, dst, x, y, out_ro, before, after);
-        eval_tile_bin_self_r(inst.op, target, l);
-    } else {
-        let l = resolve_tile(inst.lhs, dst, x, y, out_ro, before, after);
-        let r = resolve_tile(inst.rhs, dst, x, y, out_ro, before, after);
-        eval_tile_bin_disjoint(inst.op, target, l, r);
+        InstKind::Single(op) => {
+            if a_is_dst && b_is_dst {
+                eval_tile_bin_self_both(op, target);
+            } else if a_is_dst {
+                let r = resolve_tile(inst.b, dst, x, y, out_ro, before, after);
+                eval_tile_bin_self_l(op, target, r);
+            } else if b_is_dst {
+                let l = resolve_tile(inst.a, dst, x, y, out_ro, before, after);
+                eval_tile_bin_self_r(op, target, l);
+            } else {
+                let l = resolve_tile(inst.a, dst, x, y, out_ro, before, after);
+                let r = resolve_tile(inst.b, dst, x, y, out_ro, before, after);
+                eval_tile_bin_disjoint(op, target, l, r);
+            }
+        }
+        InstKind::FusedL(op1, op2) => {
+            let c_is_dst = matches!(inst.c, SlotVal::Slot(s) if s == dst);
+            match (a_is_dst, b_is_dst, c_is_dst) {
+                (false, false, false) => {
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, x);
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, x);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_l_vvv(op1, op2, target, av, bv, cv);
+                }
+                (true, false, false) => {
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, x);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_l_dvv(op1, op2, target, bv, cv);
+                }
+                (false, true, false) => {
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, x);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_l_vdv(op1, op2, target, av, cv);
+                }
+                (false, false, true) => {
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, x);
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_l_vvd(op1, op2, target, av, bv);
+                }
+                (true, true, false) => {
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_l_ddv(op1, op2, target, cv);
+                }
+                (true, true, true) => {
+                    eval_tile_fused_l_ddd(op1, op2, target);
+                }
+                _ => {
+                    let saved = *target;
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, &saved);
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, &saved);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, &saved);
+                    eval_tile_fused_l_vvv(op1, op2, target, av, bv, cv);
+                }
+            }
+        }
+        InstKind::FusedR(op1, op2) => {
+            let c_is_dst = matches!(inst.c, SlotVal::Slot(s) if s == dst);
+            match (a_is_dst, b_is_dst, c_is_dst) {
+                (false, false, false) => {
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, x);
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, x);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_r_vvv(op1, op2, target, av, bv, cv);
+                }
+                (true, false, false) => {
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, x);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_r_dvv(op1, op2, target, bv, cv);
+                }
+                (false, true, false) => {
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, x);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_r_vdv(op1, op2, target, av, cv);
+                }
+                (false, false, true) => {
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, x);
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, x);
+                    eval_tile_fused_r_vvd(op1, op2, target, av, bv);
+                }
+                _ => {
+                    let saved = *target;
+                    let av = resolve_tile_vec(inst.a, dst, x, y, out_ro, before, after, &saved);
+                    let bv = resolve_tile_vec(inst.b, dst, x, y, out_ro, before, after, &saved);
+                    let cv = resolve_tile_vec(inst.c, dst, x, y, out_ro, before, after, &saved);
+                    eval_tile_fused_r_vvv(op1, op2, target, av, bv, cv);
+                }
+            }
+        }
     }
 }
 
@@ -570,6 +1044,30 @@ fn resolve_slice<'a, const N: usize>(
     }
 }
 
+fn resolve_slice_vec<'a, const N: usize>(
+    v: SlotVal,
+    dst: u8,
+    n: usize,
+    x: &'a [f32],
+    y: &'a [f32],
+    out_s: &'a [f32],
+    before: &'a [[f32; N]],
+    after: &'a [[f32; N]],
+    saved: &'a [f32],
+) -> &'a [f32] {
+    match v {
+        SlotVal::A => x,
+        SlotVal::B => y,
+        SlotVal::Slot(s) if s == dst => saved,
+        SlotVal::Slot(0) => out_s,
+        SlotVal::Slot(s) if dst == 0 => &after[s as usize - 1][..n],
+        SlotVal::Slot(s) if s < dst => &before[s as usize - 1][..n],
+        SlotVal::Slot(s) => &after[(s - dst - 1) as usize][..n],
+        SlotVal::Const(_) => unreachable!(),
+    }
+}
+
+#[inline(never)]
 fn eval_inst_slice<const N: usize>(
     inst: Inst,
     x: &[f32],
@@ -579,8 +1077,8 @@ fn eval_inst_slice<const N: usize>(
 ) {
     let n = out.len();
     let dst = inst.dst;
-    let l_is_dst = matches!(inst.lhs, SlotVal::Slot(s) if s == dst);
-    let r_is_dst = matches!(inst.rhs, SlotVal::Slot(s) if s == dst);
+    let a_is_dst = matches!(inst.a, SlotVal::Slot(s) if s == dst);
+    let b_is_dst = matches!(inst.b, SlotVal::Slot(s) if s == dst);
     let (target, before, after, out_ro): (&mut [f32], &[[f32; N]], &[[f32; N]], &[f32]) =
         if dst == 0 {
             (out, &[], rows, &[])
@@ -590,78 +1088,113 @@ fn eval_inst_slice<const N: usize>(
             let (target, after) = mid.split_first_mut().unwrap();
             (&mut target[..n], before, after, out)
         };
-    if inst.op == Op::Neg {
-        if l_is_dst {
-            for v in target.iter_mut() {
-                *v = -*v;
-            }
-        } else {
-            match resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after) {
-                ValRef::Vec(src) => {
-                    for (d, &s) in target.iter_mut().zip(src) {
-                        *d = -s;
-                    }
+    match inst.kind {
+        InstKind::Single(Op::Neg) => {
+            if a_is_dst {
+                for v in target.iter_mut() {
+                    *v = -*v;
                 }
-                ValRef::Scalar(c) => target.fill(-c),
+            } else {
+                match resolve_slice(inst.a, dst, n, x, y, out_ro, before, after) {
+                    ValRef::Vec(src) => {
+                        for (d, &s) in target.iter_mut().zip(src) {
+                            *d = -s;
+                        }
+                    }
+                    ValRef::Scalar(c) => target.fill(-c),
+                }
             }
         }
-        return;
-    }
-    if l_is_dst && r_is_dst {
-        for_bin_op!(inst.op, |f, _r| {
-            for v in target.iter_mut() {
-                *v = f(*v, *v);
+        InstKind::Single(op) => {
+            if a_is_dst && b_is_dst {
+                for_bin_op!(op, |f, _r| {
+                    for v in target.iter_mut() {
+                        *v = f(*v, *v);
+                    }
+                });
+            } else if a_is_dst {
+                let r = resolve_slice(inst.b, dst, n, x, y, out_ro, before, after);
+                for_bin_op!(op, |f, _r| match r {
+                    ValRef::Vec(rv) => {
+                        for (v, &y) in target.iter_mut().zip(rv) {
+                            *v = f(*v, y);
+                        }
+                    }
+                    ValRef::Scalar(c) => {
+                        for v in target.iter_mut() {
+                            *v = f(*v, c);
+                        }
+                    }
+                });
+            } else if b_is_dst {
+                let l = resolve_slice(inst.a, dst, n, x, y, out_ro, before, after);
+                for_bin_op!(op, |f, _r| match l {
+                    ValRef::Vec(lv) => {
+                        for (v, &x) in target.iter_mut().zip(lv) {
+                            *v = f(x, *v);
+                        }
+                    }
+                    ValRef::Scalar(c) => {
+                        for v in target.iter_mut() {
+                            *v = f(c, *v);
+                        }
+                    }
+                });
+            } else {
+                let l = resolve_slice(inst.a, dst, n, x, y, out_ro, before, after);
+                let r = resolve_slice(inst.b, dst, n, x, y, out_ro, before, after);
+                for_bin_op!(op, |f, _r| match (l, r) {
+                    (ValRef::Vec(lv), ValRef::Vec(rv)) => {
+                        for ((v, &u), &w) in target.iter_mut().zip(lv).zip(rv) {
+                            *v = f(u, w);
+                        }
+                    }
+                    (ValRef::Vec(lv), ValRef::Scalar(c)) => {
+                        for (v, &u) in target.iter_mut().zip(lv) {
+                            *v = f(u, c);
+                        }
+                    }
+                    (ValRef::Scalar(c), ValRef::Vec(rv)) => {
+                        for (v, &w) in target.iter_mut().zip(rv) {
+                            *v = f(c, w);
+                        }
+                    }
+                    (ValRef::Scalar(u), ValRef::Scalar(w)) => target.fill(f(u, w)),
+                });
             }
-        });
-    } else if l_is_dst {
-        let r = resolve_slice(inst.rhs, dst, n, x, y, out_ro, before, after);
-        for_bin_op!(inst.op, |f, _r| match r {
-            ValRef::Vec(rv) => {
-                for (v, &y) in target.iter_mut().zip(rv) {
-                    *v = f(*v, y);
+        }
+        InstKind::FusedL(op1, op2) => {
+            let c_is_dst = matches!(inst.c, SlotVal::Slot(s) if s == dst);
+            let mut saved = [0.0f32; N];
+            if a_is_dst || b_is_dst || c_is_dst {
+                saved[..n].copy_from_slice(target);
+            }
+            let s = &saved[..n];
+            let av = resolve_slice_vec(inst.a, dst, n, x, y, out_ro, before, after, s);
+            let bv = resolve_slice_vec(inst.b, dst, n, x, y, out_ro, before, after, s);
+            let cv = resolve_slice_vec(inst.c, dst, n, x, y, out_ro, before, after, s);
+            for_fused_ops!(op1, op2, |f1, f2| {
+                for k in 0..n {
+                    target[k] = f2(f1(av[k], bv[k]), cv[k]);
                 }
+            });
+        }
+        InstKind::FusedR(op1, op2) => {
+            let c_is_dst = matches!(inst.c, SlotVal::Slot(s) if s == dst);
+            let mut saved = [0.0f32; N];
+            if a_is_dst || b_is_dst || c_is_dst {
+                saved[..n].copy_from_slice(target);
             }
-            ValRef::Scalar(c) => {
-                for v in target.iter_mut() {
-                    *v = f(*v, c);
+            let s = &saved[..n];
+            let av = resolve_slice_vec(inst.a, dst, n, x, y, out_ro, before, after, s);
+            let bv = resolve_slice_vec(inst.b, dst, n, x, y, out_ro, before, after, s);
+            let cv = resolve_slice_vec(inst.c, dst, n, x, y, out_ro, before, after, s);
+            for_fused_ops!(op1, op2, |f1, f2| {
+                for k in 0..n {
+                    target[k] = f2(cv[k], f1(av[k], bv[k]));
                 }
-            }
-        });
-    } else if r_is_dst {
-        let l = resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after);
-        for_bin_op!(inst.op, |f, _r| match l {
-            ValRef::Vec(lv) => {
-                for (v, &x) in target.iter_mut().zip(lv) {
-                    *v = f(x, *v);
-                }
-            }
-            ValRef::Scalar(c) => {
-                for v in target.iter_mut() {
-                    *v = f(c, *v);
-                }
-            }
-        });
-    } else {
-        let l = resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after);
-        let r = resolve_slice(inst.rhs, dst, n, x, y, out_ro, before, after);
-        for_bin_op!(inst.op, |f, _r| match (l, r) {
-            (ValRef::Vec(lv), ValRef::Vec(rv)) => {
-                for ((v, &u), &w) in target.iter_mut().zip(lv).zip(rv) {
-                    *v = f(u, w);
-                }
-            }
-            (ValRef::Vec(lv), ValRef::Scalar(c)) => {
-                for (v, &u) in target.iter_mut().zip(lv) {
-                    *v = f(u, c);
-                }
-            }
-            (ValRef::Scalar(c), ValRef::Vec(rv)) => {
-                for (v, &w) in target.iter_mut().zip(rv) {
-                    *v = f(c, w);
-                }
-            }
-            (ValRef::Scalar(u), ValRef::Scalar(w)) => target.fill(f(u, w)),
-        });
+            });
+        }
     }
 }
 

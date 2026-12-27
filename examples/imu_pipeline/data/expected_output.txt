@@ -1,0 +1,8 @@
+samples=32
+stage=compensate_accel requested=Auto executed=Cpu oracle_max_abs_err=0.000000
+stage=fuse_tilt_metric requested=Auto executed=Cpu oracle_max_abs_err=0.000000
+ax_smooth_rms=0.620875
+tilt_rms=0.007596
+tilt_min=-0.010153
+tilt_max=0.012563
+frame_checksum=14696

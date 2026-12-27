@@ -1,0 +1,7 @@
+format = 1
+
+[dependencies.dsp]
+name = "dsp"
+version = "1.0.0"
+source = "path:dsp"
+sha256 = "a3c2d42eb79eefc59e15bf9b3843bf4b06aee70014cea3b45daf07e669cb0e88"

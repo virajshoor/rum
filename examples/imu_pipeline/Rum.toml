@@ -1,0 +1,6 @@
+[package]
+name = "imu_pipeline"
+version = "1.0.0"
+
+[dependencies]
+dsp = { path = "dsp", version = "^1.0" }

@@ -1,0 +1,438 @@
+//! Rum 1.0 flagship end-to-end IMU telemetry calibration and sensor-fusion pipeline.
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImuSample {
+    sample_id: u32,
+    dt_s: f32,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    temp_c: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PipelineError {
+    Io(String),
+    EmptyInput,
+    WrongColumnCount { line: usize, found: usize },
+    InvalidField { line: usize, field: &'static str },
+    NonPositiveDt { line: usize },
+    UnexpectedSampleCount { found: usize, expected: usize },
+    DispatchFailed { stage: &'static str, detail: String },
+    OracleMismatch { stage: &'static str, lane: usize },
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
+            Self::EmptyInput => write!(f, "input CSV contained no samples"),
+            Self::WrongColumnCount { line, found } => {
+                write!(f, "line {line}: expected 9 CSV columns, found {found}")
+            }
+            Self::InvalidField { line, field } => {
+                write!(f, "line {line}: invalid numeric value for `{field}`")
+            }
+            Self::NonPositiveDt { line } => {
+                write!(f, "line {line}: dt_s must be finite and strictly positive")
+            }
+            Self::UnexpectedSampleCount { found, expected } => {
+                write!(f, "expected {expected} samples per frame, found {found}")
+            }
+            Self::DispatchFailed { stage, detail } => {
+                write!(f, "stage `{stage}` dispatch failed: {detail}")
+            }
+            Self::OracleMismatch { stage, lane } => {
+                write!(f, "stage `{stage}` output diverged from scalar oracle at lane {lane}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchMode {
+    Auto,
+    Cpu,
+    MetalWithFallback,
+}
+
+impl DispatchMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "Cpu",
+            Self::MetalWithFallback => "Metal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StageOutcome {
+    stage: &'static str,
+    requested: &'static str,
+    executed: crate::compute::Target,
+    fallback: bool,
+    max_abs_err: f32,
+}
+
+#[derive(Clone, Debug)]
+struct PipelineReport {
+    sample_count: usize,
+    stage1: StageOutcome,
+    stage2: StageOutcome,
+    ax_smooth_rms: f32,
+    tilt_rms: f32,
+    tilt_min: f32,
+    tilt_max: f32,
+    frame_checksum: u64,
+}
+
+fn parse_f32_finite(raw: &str, line: usize, field: &'static str) -> Result<f32, PipelineError> {
+    let v = raw
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| PipelineError::InvalidField { line, field })?;
+    if !v.is_finite() {
+        return Err(PipelineError::InvalidField { line, field });
+    }
+    Ok(v)
+}
+
+fn parse_csv(text: &str) -> Result<Vec<ImuSample>, PipelineError> {
+    let mut samples = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() != 9 {
+            return Err(PipelineError::WrongColumnCount {
+                line: line_no,
+                found: cols.len(),
+            });
+        }
+        let sample_id = cols[0]
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| PipelineError::InvalidField {
+                line: line_no,
+                field: "sample_id",
+            })?;
+        let dt_s = parse_f32_finite(cols[1], line_no, "dt_s")?;
+        if dt_s <= 0.0 {
+            return Err(PipelineError::NonPositiveDt { line: line_no });
+        }
+        samples.push(ImuSample {
+            sample_id,
+            dt_s,
+            ax: parse_f32_finite(cols[2], line_no, "ax_mps2")?,
+            ay: parse_f32_finite(cols[3], line_no, "ay_mps2")?,
+            az: parse_f32_finite(cols[4], line_no, "az_mps2")?,
+            gx: parse_f32_finite(cols[5], line_no, "gx_rad_s")?,
+            gy: parse_f32_finite(cols[6], line_no, "gy_rad_s")?,
+            gz: parse_f32_finite(cols[7], line_no, "gz_rad_s")?,
+            temp_c: parse_f32_finite(cols[8], line_no, "temp_c")?,
+        });
+    }
+    if samples.is_empty() {
+        return Err(PipelineError::EmptyInput);
+    }
+    Ok(samples)
+}
+
+fn target_name(t: crate::compute::Target) -> &'static str {
+    match t {
+        crate::compute::Target::Auto => "Auto",
+        crate::compute::Target::Cpu => "Cpu",
+        crate::compute::Target::Metal => "Metal",
+    }
+}
+
+fn dispatch_stage(
+    stage: &'static str,
+    mode: DispatchMode,
+    run_fn: fn(
+        crate::compute::Target,
+        &[f32],
+        &[f32],
+        &mut [f32],
+    ) -> Result<crate::compute::Target, crate::compute::Error>,
+    oracle_fn: fn(f32, f32) -> f32,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) -> Result<StageOutcome, PipelineError> {
+    let (executed, fallback) = match mode {
+        DispatchMode::Auto => (
+            run_fn(crate::compute::Target::Auto, a, b, out).map_err(|e| {
+                PipelineError::DispatchFailed {
+                    stage,
+                    detail: format!("{e:?}"),
+                }
+            })?,
+            false,
+        ),
+        DispatchMode::Cpu => (
+            run_fn(crate::compute::Target::Cpu, a, b, out).map_err(|e| {
+                PipelineError::DispatchFailed {
+                    stage,
+                    detail: format!("{e:?}"),
+                }
+            })?,
+            false,
+        ),
+        DispatchMode::MetalWithFallback => match run_fn(crate::compute::Target::Metal, a, b, out) {
+            Ok(t) => (t, false),
+            Err(crate::compute::Error::Unavailable) => (
+                run_fn(crate::compute::Target::Cpu, a, b, out).map_err(|e| {
+                    PipelineError::DispatchFailed {
+                        stage,
+                        detail: format!("{e:?}"),
+                    }
+                })?,
+                true,
+            ),
+            Err(e) => {
+                return Err(PipelineError::DispatchFailed {
+                    stage,
+                    detail: format!("{e:?}"),
+                })
+            }
+        },
+    };
+
+    let mut max_abs_err = 0.0f32;
+    for i in 0..out.len() {
+        let want = oracle_fn(a[i], b[i]);
+        let got = out[i];
+        let err = (got - want).abs();
+        if executed == crate::compute::Target::Cpu {
+            if got.to_bits() != want.to_bits() {
+                return Err(PipelineError::OracleMismatch { stage, lane: i });
+            }
+        } else if !got.is_finite() || err > 1e-6 {
+            return Err(PipelineError::OracleMismatch { stage, lane: i });
+        }
+        if err > max_abs_err {
+            max_abs_err = err;
+        }
+    }
+
+    Ok(StageOutcome {
+        stage,
+        requested: mode.label(),
+        executed,
+        fallback,
+        max_abs_err,
+    })
+}
+
+fn run_pipeline(samples: &[ImuSample], mode: DispatchMode) -> Result<PipelineReport, PipelineError> {
+    if samples.len() != dsp::FRAME_LEN {
+        return Err(PipelineError::UnexpectedSampleCount {
+            found: samples.len(),
+            expected: dsp::FRAME_LEN,
+        });
+    }
+
+    let mut ax = [0.0f32; dsp::FRAME_LEN];
+    let mut temp_delta = [0.0f32; dsp::FRAME_LEN];
+    let mut gz = [0.0f32; dsp::FRAME_LEN];
+    for (i, s) in samples.iter().enumerate() {
+        ax[i] = s.ax;
+        temp_delta[i] = s.temp_c - dsp::REF_TEMP_C;
+        gz[i] = s.gz;
+    }
+
+    // Stage 1: thermal & nonlinearity compensation via @kernel @noalloc
+    let mut ax_comp = [0.0f32; dsp::FRAME_LEN];
+    let stage1 = dispatch_stage(
+        "compensate_accel",
+        mode,
+        dsp::compensate_accel::dispatch,
+        dsp::compensate_accel,
+        &ax,
+        &temp_delta,
+        &mut ax_comp,
+    )?;
+
+    // Stage 2: statically verified zero-alloc FIR calibration & smoothing
+    let ax_smooth = dsp::calibrate_and_smooth(ax_comp, 0.002, 1.001);
+    let ax_smooth_rms = (dsp::frame_energy(ax_smooth) / (dsp::FRAME_LEN as f32)).sqrt();
+
+    // Stage 3: sensor-fusion tilt metric via @kernel @noalloc
+    let mut tilt = [0.0f32; dsp::FRAME_LEN];
+    let stage2 = dispatch_stage(
+        "fuse_tilt_metric",
+        mode,
+        dsp::fuse_tilt_metric::dispatch,
+        dsp::fuse_tilt_metric,
+        &ax_smooth,
+        &gz,
+        &mut tilt,
+    )?;
+
+    let tilt_rms = (dsp::frame_energy(tilt) / (dsp::FRAME_LEN as f32)).sqrt();
+    let mut tilt_min = f32::INFINITY;
+    let mut tilt_max = f32::NEG_INFINITY;
+    let mut bytes = Vec::with_capacity(dsp::FRAME_LEN * 4);
+    for v in tilt {
+        if v < tilt_min {
+            tilt_min = v;
+        }
+        if v > tilt_max {
+            tilt_max = v;
+        }
+        let quantized = (v * 100_000.0).round() as i32;
+        bytes.extend_from_slice(&quantized.to_le_bytes());
+    }
+    let frame_checksum = simd::checksum(&bytes);
+    debug_assert_eq!(frame_checksum, simd::portable(&bytes));
+
+    Ok(PipelineReport {
+        sample_count: samples.len(),
+        stage1,
+        stage2,
+        ax_smooth_rms,
+        tilt_rms,
+        tilt_min,
+        tilt_max,
+        frame_checksum,
+    })
+}
+
+fn format_report(r: &PipelineReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("samples={}\n", r.sample_count));
+    for st in [r.stage1, r.stage2] {
+        let fb = if st.fallback { " fallback=true" } else { "" };
+        out.push_str(&format!(
+            "stage={} requested={} executed={}{} oracle_max_abs_err={:.6}\n",
+            st.stage,
+            st.requested,
+            target_name(st.executed),
+            fb,
+            st.max_abs_err
+        ));
+    }
+    out.push_str(&format!("ax_smooth_rms={:.6}\n", r.ax_smooth_rms));
+    out.push_str(&format!("tilt_rms={:.6}\n", r.tilt_rms));
+    out.push_str(&format!("tilt_min={:.6}\n", r.tilt_min));
+    out.push_str(&format!("tilt_max={:.6}\n", r.tilt_max));
+    out.push_str(&format!("frame_checksum={}\n", r.frame_checksum));
+    out
+}
+
+fn load_and_run(path: &Path, mode: DispatchMode) -> Result<PipelineReport, PipelineError> {
+    let text = fs::read_to_string(path).map_err(|e| PipelineError::Io(e.to_string()))?;
+    let samples = parse_csv(&text)?;
+    run_pipeline(&samples, mode)
+}
+
+fn main() {
+    let mut mode = DispatchMode::Auto;
+    let mut csv_path = String::from("data/imu_samples.csv");
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cpu" => mode = DispatchMode::Cpu,
+            "--auto" => mode = DispatchMode::Auto,
+            "--metal" => mode = DispatchMode::MetalWithFallback,
+            "--input" => {
+                if let Some(p) = args.next() {
+                    csv_path = p;
+                } else {
+                    eprintln!("error: --input requires a file path");
+                    std::process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unrecognized argument `{other}`");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    match load_and_run(Path::new(&csv_path), mode) {
+        Ok(report) => print!("{}", format_report(&report)),
+        Err(err) => {
+            eprintln!("imu_pipeline error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sample_dataset_and_matches_expected_output() {
+        let report =
+            load_and_run(Path::new("data/imu_samples.csv"), DispatchMode::Auto).unwrap();
+        let rendered = format_report(&report);
+        let expected = fs::read_to_string("data/expected_output.txt").unwrap();
+        assert_eq!(rendered, expected);
+        assert_eq!(report.stage1.executed, crate::compute::Target::Cpu);
+        assert_eq!(report.stage2.executed, crate::compute::Target::Cpu);
+    }
+
+    #[test]
+    fn rejects_malformed_csv_inputs() {
+        assert_eq!(parse_csv("# comment only\n\n"), Err(PipelineError::EmptyInput));
+        assert_eq!(
+            parse_csv("0,0.01,1.0,2.0\n"),
+            Err(PipelineError::WrongColumnCount { line: 1, found: 4 })
+        );
+        assert_eq!(
+            parse_csv("0,0.01,bad,0,9.8,0,0,0,25.0\n"),
+            Err(PipelineError::InvalidField {
+                line: 1,
+                field: "ax_mps2"
+            })
+        );
+        assert_eq!(
+            parse_csv("0,0.0,0,0,9.8,0,0,0,25.0\n"),
+            Err(PipelineError::NonPositiveDt { line: 1 })
+        );
+        assert_eq!(
+            parse_csv("0,NaN,0,0,9.8,0,0,0,25.0\n"),
+            Err(PipelineError::InvalidField {
+                line: 1,
+                field: "dt_s"
+            })
+        );
+    }
+
+    #[test]
+    fn cpu_and_metal_fallback_match_scalar_oracle() {
+        let samples = parse_csv(&fs::read_to_string("data/imu_samples.csv").unwrap()).unwrap();
+        let cpu_report = run_pipeline(&samples, DispatchMode::Cpu).unwrap();
+        let metal_report = run_pipeline(&samples, DispatchMode::MetalWithFallback).unwrap();
+        assert_eq!(cpu_report.frame_checksum, metal_report.frame_checksum);
+        assert!((cpu_report.tilt_rms - metal_report.tilt_rms).abs() < 1e-6);
+        if std::env::var_os("REQUIRE_METAL").is_some() {
+            assert_eq!(metal_report.stage1.executed, crate::compute::Target::Metal);
+            assert_eq!(metal_report.stage2.executed, crate::compute::Target::Metal);
+            assert!(!metal_report.stage1.fallback);
+            assert!(!metal_report.stage2.fallback);
+        } else if metal_report.stage1.executed == crate::compute::Target::Cpu {
+            assert!(metal_report.stage1.fallback);
+            assert!(metal_report.stage2.fallback);
+        } else {
+            assert_eq!(metal_report.stage1.executed, crate::compute::Target::Metal);
+            assert_eq!(metal_report.stage2.executed, crate::compute::Target::Metal);
+            assert!(!metal_report.stage1.fallback);
+            assert!(!metal_report.stage2.fallback);
+        }
+    }
+}

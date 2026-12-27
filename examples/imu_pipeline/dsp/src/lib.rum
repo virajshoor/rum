@@ -1,0 +1,73 @@
+//! Self-contained, statically verified DSP & sensor-fusion stages for the
+//! Rum 1.0 IMU telemetry pipeline.
+
+pub const WINDOW: usize = 4;
+pub const FRAME_LEN: usize = 32;
+pub const REF_TEMP_C: f32 = 25.0;
+
+pub mod filter {
+    pub const LEN: usize = 32;
+    pub const TAPS: usize = 4;
+
+    pub fn fir4_weighted(window: [f32; 4]) -> f32 {
+        let weights: [f32; 4] = [0.15, 0.35, 0.35, 0.15];
+        let mut acc = 0.0f32;
+        for i in 0..TAPS {
+            acc += window[i] * weights[i];
+        }
+        acc
+    }
+
+    pub fn smooth_channel(samples: [f32; 32]) -> [f32; 32] {
+        let mut out = [0.0f32; 32];
+        for i in 0..LEN {
+            let i0 = if i >= 3 { i - 3 } else { 0 };
+            let i1 = if i >= 2 { i - 2 } else { 0 };
+            let i2 = if i >= 1 { i - 1 } else { 0 };
+            let win = [samples[i0], samples[i1], samples[i2], samples[i]];
+            out[i] = fir4_weighted(win);
+        }
+        out
+    }
+
+    pub fn sum_of_squares(samples: [f32; 32]) -> f32 {
+        let mut acc = 0.0f32;
+        for v in samples {
+            acc += v * v;
+        }
+        acc
+    }
+}
+
+@budget(heap: 0, iterations: 192, calls: 33, io: false, blocking: false, device: 0)
+pub fn calibrate_and_smooth(raw: [f32; 32], bias: f32, scale: f32) -> [f32; 32] {
+    let mut scaled = [0.0f32; 32];
+    for i in 0..FRAME_LEN {
+        scaled[i] = (raw[i] - bias) * scale;
+    }
+    filter::smooth_channel(scaled)
+}
+
+@budget(heap: 0, iterations: 32, calls: 1, io: false, blocking: false, device: 0)
+pub fn frame_energy(samples: [f32; 32]) -> f32 {
+    filter::sum_of_squares(samples)
+}
+
+@kernel
+@noalloc
+pub fn compensate_accel(raw_ax: f32, temp_delta: f32) -> f32 {
+    let drift = temp_delta * 0.0125;
+    let centered = raw_ax - drift;
+    let nonlinear = centered * centered * 0.002;
+    centered - nonlinear + (-0.005)
+}
+
+@kernel
+@noalloc
+pub fn fuse_tilt_metric(ax_cal: f32, gz_rate: f32) -> f32 {
+    let accel_term = ax_cal * 0.1019368;
+    let gyro_term = gz_rate * 0.01;
+    let blend = accel_term * 0.12 + gyro_term * 0.88;
+    let damping = -(blend * blend) * 0.05;
+    blend + damping
+}
