@@ -25,3 +25,6 @@ serde={version="1",features=["derive"]}
 semver="1"
 sha2="0.10"
 toml="0.8"
+[[bin]]
+name="rum-lsp"
+path="cli/lsp.rs"
