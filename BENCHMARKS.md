@@ -1,6 +1,52 @@
 # Measurements
 
-## Rum 0.2 pointwise execution
+## Rum 1.0.0 measurements
+
+All local measurements were collected on **Apple M1 Max** (10 logical CPUs, 64 GB RAM, 32-core GPU with Metal 4), **macOS 27.2.1** (`macOS-27.2.1-arm64`), **`rustc 1.101.0 (4fe83d837 2026-12-22)`** (LLVM 23.1.8), and **Apple Clang 21.0.0**, with uncontrolled thermals and background load.
+
+### Pointwise kernel and dynamic fused execution (`benchmarks/kernel.py`)
+
+Evaluating `(x - y) * (x + y) + x * y` on `1,048,576` `f32` pairs (`--profile performance --target native`, 3 warmups, 15 measured samples, scalar reference verification outside timing):
+
+| Path | 0.1 baseline (ms) | 0.2 baseline (ms) | 1.0.0 (ms, median ± SD) | vs 0.2 |
+|---|---:|---:|---:|---:|
+| Dynamic `compute::Expr` | 20.940 ± 0.277 | 0.570 ± 0.053 | **0.423 ± 0.045** (tail 0.363) | **1.35× faster** (~49× vs 0.1) |
+| Hand-written `zip` control | 0.147 ± 0.022 | 0.161 ± 0.012 | **0.187 ± 0.020** | ~parity |
+| Generated `@kernel` (`energy::run`) | — | 0.163 ± 0.013 | **0.173 ± 0.024** | matches direct loop |
+
+The 1.0.0 harness binary size is `555,256` bytes. Detailed 7-shape CPU tiled-fusion results (`benchmarks/compute02.rs`) and Metal cold/warm/cached dispatch timings (`runtime/bench.rs`) are recorded in [Hardware backends](HARDWARE_BACKENDS.md#cpu-tiled-planner-measurements-for-100-benchmarkscompute02rs): at `1,048,576` lanes, 1.0.0's 2-op fusion and `TILE = 512` tiled executor run **1.39×–1.88× faster** than 0.2 across all six nested shapes (`tree` 605.21 -> **321.08 µs**, `comb31` 2,838.88 -> **1,658.58 µs**, `balanced31` 2,434.42 -> **1,631.58 µs**), and warm cached Metal dispatch at `1,024` lanes drops from ~911–956 µs (0.2) to **213–223 µs** (~4.3× faster).
+
+### Native numerics: Rum 1.0.0 vs Rust vs C (`benchmarks/run.py --native-cpu --no-save`)
+
+2 warmups, 7 child-process runs per executable, all 12 checksum checks passed. Rum and Rust use level 3, thin LTO, one codegen unit, checked integer overflow, and native CPU targeting; C uses C11, `-O3`, `-flto=thin`, `-ffp-contract=off`, and native CPU targeting.
+
+| Workload | Rum (ms, median ± SD) | Rust (ms, median ± SD) | C (ms, median ± SD) | Rum vs C | Rum / C binary size |
+|---|---:|---:|---:|---:|---|
+| Dot, 2M elements × 50 | **107.18** ± 1.48 | 107.52 ± 0.74 | 107.01 ± 0.68 | 1.00× | 472.5 KiB / 32.8 KiB |
+| Matrix multiply, 576², i-k-j | **36.48** ± 0.62 | 37.10 ± 0.19 | 36.18 ± 0.80 | 1.01× | 472.5 KiB / 32.9 KiB |
+| N-body, 512 bodies × 120 | **48.95** ± 0.40 | 49.36 ± 0.39 | 48.77 ± 0.43 | 1.00× | 472.5 KiB / 32.8 KiB |
+| Jacobi 2D, 512² × 600 | **55.58** ± 0.48 | 55.64 ± 0.25 | 55.78 ± 0.73 | 1.00× | 472.6 KiB / 32.9 KiB |
+
+### SIMD checksum (`simd::checksum`)
+
+| Input size | Portable median | 0.2 NEON median | 1.0.0 NEON (4-stream `vpadalq_u8`) | Speedup vs 0.2 NEON |
+|---|---:|---:|---:|---:|
+| 1 MiB (`benchmarks/simd.rum`, 21 runs) | 89.13 µs (89.04–89.21) | 44.54 µs | **17.67 µs** (17.54–17.88, **59.35 GB/s**) | **2.52×** (5.04× vs portable) |
+| 16 MiB (DRAM-bound microbenchmark) | — | 926.21 µs (18.11 GB/s) | **440.12 µs** (**38.12 GB/s**) | **2.10×** |
+
+### CLI and multi-package project latency
+
+Measured with pinned `RUM_RUSTC="$(rustup which rustc)"` on `examples/checksum.rum` and the multi-package [`examples/imu_pipeline`](examples/imu_pipeline/README.md):
+
+| Operation | Median [min, max] |
+|---|---:|
+| `rum check examples/checksum.rum` (cold) | **62.14 ms** [60.08, 136.65] |
+| `rum check examples/checksum.rum` (warm unchanged, cache hit) | **6.60 ms** [6.07, 7.74] |
+| `rum check examples/checksum.rum` (warm changed) | **61.48 ms** [60.16, 63.46] |
+| `examples/imu_pipeline` cold build | **665.84 ms** |
+| `examples/imu_pipeline` warm `rum run` | **570.69 ms** [555.71, 818.09] |
+
+## Historical Rum 0.2 pointwise execution
 
 [All observations](benchmarks/kernel-m1.json) on Apple M1 Max, macOS 27.2.1, rustc 1.101.0. The [harness](benchmarks/kernel.rum) evaluates `(x - y) * (x + y) + x * y` on 1,048,576 f32 pairs with performance profile and native CPU targeting. The first run alternated the two paths each round with three warmups and 15 measured samples per path. Every output vector is checked against a scalar reference outside the timed region. Inputs and outputs are reused. Launch, allocation and compilation are excluded. Versions run sequentially with uncontrolled thermals and background load.
 

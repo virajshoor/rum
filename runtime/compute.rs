@@ -18,6 +18,7 @@ pub enum Expr<'a> {
     Mul(&'a Self, &'a Self),
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Length,

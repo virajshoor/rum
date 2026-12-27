@@ -10,10 +10,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: uname -a && uname -m && rustup update stable && rustup default stable && rustup component add rustfmt clippy && rustc -vV
       - run: ./scripts/test.sh
       - run: ./scripts/bootstrap.sh
+      - run: |
+          for tool in rum rumc barrel rum-lsp; do
+            out="$("target/install/bin/$tool" --version)"
+            echo "$out"
+            echo "$out" | grep -q "1.0.0"
+          done
       - run: target/install/bin/rum run examples/checksum.rum
+      - run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cp -R examples/imu_pipeline "$tmp/imu_pipeline"
+          export PATH="$PWD/target/install/bin:$HOME/.cargo/bin:$PATH"
+          cd "$tmp/imu_pipeline"
+          barrel audit
+          rum run
+          rum run --safe
+          rum test
   advisories:
     runs-on: ubuntu-latest
     steps:

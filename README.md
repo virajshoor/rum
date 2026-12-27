@@ -2,9 +2,9 @@
 
 **Write once. Run at the hardware's limit.**
 
-Rum is an experimental compiled systems language built on Rust 2021 and LLVM. Its compiler checks resource budgets before native code generation. A typed array expression can run on a CPU or Apple's Metal backend. There is no mandatory garbage collector or model service.
+Rum 1.0.0 is a compiled systems language built on Rust 2021 and LLVM. Its compiler statically verifies closed-world resource contracts before native code generation and lowers typed pointwise `@kernel` functions to specialized CPU loops and Apple's Metal backend. There is no mandatory garbage collector or runtime service.
 
-This is a research preview. Read [implementation status](IMPLEMENTATION_STATUS.md) before adopting it. The tagline describes a goal.
+Read [implementation status](IMPLEMENTATION_STATUS.md) and the [1.0 specification](SPECIFICATION.md) for the exact scope of 1.0 guarantees and explicit boundaries.
 
 ## Get started
 
@@ -21,11 +21,11 @@ cd hello
 rum run
 ```
 
-The first build downloads the crates pinned in Cargo.lock. Use `CARGO_NET_OFFLINE=true ./scripts/bootstrap.sh` after caching them. Set PREFIX to change the installation prefix. The installed compiler still invokes rustc. Compiled native programs run independently of Rum. Bash completions are in scripts/rum.bash.
+The first build downloads the crates pinned in `Cargo.lock`. Use `CARGO_NET_OFFLINE=true ./scripts/bootstrap.sh` after caching them. Set `PREFIX` to change the installation prefix. The installed compiler invokes `rustc`; compiled native programs run independently of Rum. Bash completions are in `scripts/rum.bash`, and editor integration (`rum-lsp`) is documented in [Editor setup](docs/EDITOR_SETUP.md).
 
-## New in the 0.2 preview
+## Pointwise kernels and hardware dispatch
 
-Write a scalar formula and apply it to whole slices. The compiler verifies the two-input kernel, generates a specialised CPU loop and builds a matching expression for Metal. Use `--safe` for a CPU-only build that forbids unsafe code in the compiled unit.
+Write a scalar formula with `f32` literals, unary negation, and immutable `let` intermediates, then apply it across whole slices. The compiler verifies the two-input kernel, generates a specialized CPU loop, and builds a matching typed expression tree for CPU tiled fusion or Apple Metal. Use `--safe` for a CPU-only build that enforces `forbid(unsafe_code)` across the compiled unit.
 
 ```rum
 @kernel
@@ -45,11 +45,11 @@ rum run examples/kernel.rum --safe --profile performance --target native
 rum inspect kernels examples/kernel.rum
 ```
 
-The output is `[25.0, 169.0, 289.0]`. See [kernel semantics](SPECIFICATION.md#pointwise-kernels) and [measurements](BENCHMARKS.md).
+The output is `[25.0, 169.0, 289.0]`. See [kernel semantics](SPECIFICATION.md#pointwise-kernels) and [1.0 measurements](BENCHMARKS.md).
 
 ## Give a function a budget
 
-```rust
+```rum
 @budget(heap: 0, io: false, blocking: false)
 fn checksum(data: &[u8]) -> u64 {
     let mut sum: u64 = 0;
@@ -76,7 +76,15 @@ rum run examples/simd.rum --profile performance --target native
 ./scripts/test.sh
 ```
 
-The checksum prints 308. Its heap bound is zero, and the number of iterations depends on the input. The report distinguishes those facts. A direct call to an unverified allocator fails compilation inside this function.
+The checksum prints `308`. Its heap bound is zero, while its iteration count depends on the input slice length; fixed-size arrays (`[T; N]`), checked literal `const` items, and inline `mod` callees carry static iteration and call bounds.
+
+## Flagship multi-package example
+
+[`examples/imu_pipeline`](examples/imu_pipeline/README.md) combines a Barrel-locked DSP dependency (`Rum.lock`), verified `@budget` filters across inline modules, two `@kernel @noalloc` stages with scalar-oracle verification, NEON/SIMD checksums, optional Metal dispatch, `--safe` fallback, and unit tests:
+
+```sh
+(cd examples/imu_pipeline && barrel audit && rum run && rum test)
+```
 
 For faster repeated checks of unchanged standalone files, try the [optional check cache](ARCHITECTURE.md#optional-check-cache) with a pinned toolchain.
 
@@ -90,14 +98,17 @@ See [the peer benchmarks](benchmarks/peers/README.md) for timings against Blood 
 
 | Topic | Guide |
 |---|---|
-| Grammar, examples and commands | [Specification](SPECIFICATION.md) |
+| Grammar, examples and 1.0 compatibility | [Specification](SPECIFICATION.md) |
 | Static bounds and limitations | [Contracts](RESOURCE_CONTRACTS.md) |
 | Ownership, concurrency and unsafe code | [Memory model](MEMORY_MODEL.md) |
 | Backend and library API | [Architecture](ARCHITECTURE.md) |
 | Metal, SIMD and dispatch costs | [Hardware](HARDWARE_BACKENDS.md) |
 | Local packages, pinned Git and locks | [Barrel](docs/BARREL.md) |
+| Editor & LSP integration (`rum-lsp`) | [Editor setup](docs/EDITOR_SETUP.md) |
+| Upgrading from 0.2 to 1.0 | [Migration guide](docs/MIGRATION_0.2_TO_1.0.md) |
+| Flagship IMU telemetry pipeline | [IMU pipeline example](examples/imu_pipeline/README.md) |
 | Measurements and methodology | [Benchmarks](BENCHMARKS.md) |
 | Language comparisons and design choices | [Research](docs/RESEARCH.md) |
-| Work remaining | [Roadmap](ROADMAP.md) |
+| Post-1.0 roadmap | [Roadmap](ROADMAP.md) |
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Apache 2.0](LICENSE)

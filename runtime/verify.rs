@@ -180,6 +180,11 @@ fn metal_parity() {
             let mut gpu = vec![0.; n];
             dispatch(Target::Cpu, expr, &a, &b, &mut cpu).unwrap();
             let result = dispatch(Target::Metal, expr, &a, &b, &mut gpu);
+            if cfg!(rum_safe) {
+                assert_eq!(result, Err(Error::Unavailable));
+                assert!(gpu.iter().all(|&v| v == 0.0));
+                return;
+            }
             if result == Err(Error::Unavailable) && std::env::var_os("REQUIRE_METAL").is_none() {
                 eprintln!("Metal unavailable");
                 return;

@@ -4,7 +4,7 @@ The host path delegates code generation to Rust and LLVM. Portable uses the targ
 
 ### Explicit CPU variants
 
-`simd::checksum(&bytes)` selects an implementation of the wrapping u64 sum of u8 values at runtime. AArch64 uses NEON widening reductions on 16-byte chunks if detected. x86-64 has an AVX2 sum-of-absolute-differences path on 32-byte chunks. Both handle unaligned input, finish tails with `simd::portable`, and fall back to that loop if the feature is absent. The x86-64 path has not been exercised on this Mac. This specialization is limited to the checksum library routine.
+`simd::checksum(&bytes)` selects an implementation of the wrapping `u64` sum of `u8` values at runtime. AArch64 uses a 4-stream vertical NEON `vpadalq_u8` reduction over 2,048-byte blocks (widening with `vpaddlq_u16` -> `vpadalq_u32` -> a single `vaddvq_u64` per block) if NEON is detected, achieving ~59.3 GB/s on 1 MiB (L2-resident, 2.52× faster than 0.2) and ~38.1 GB/s on 16 MiB (2.10× faster than 0.2) on Apple M1 Max. x86-64 has an AVX2 sum-of-absolute-differences path on 32-byte chunks. Both handle unaligned input, finish tails with `simd::portable`, and fall back to that loop if the feature is absent or under `--safe` (`--cfg rum_safe`). The x86-64 path is exercised in CI on `ubuntu-latest` rather than on Apple Silicon. This specialization is limited to the checksum library routine.
 
 ## A small kernel language
 
@@ -27,13 +27,13 @@ fn main() {
 - `@kernel` accepts finite `f32` literals (unsuffixed floats, `f32`-suffixed floats, and `f32`-suffixed integers such as `2f32`; non-finite floats, unsuffixed integers, and other suffixes fail with `R4002`), unary negation (`-expr`), and immutable local intermediates (`let name = expr;` or `let name: f32 = expr;`) before the final tail expression (`let mut`, patterns, `_`, `ref`, shadowing/duplicates, non-`f32` types, uninitialized or `let-else` bindings, attributes, and statement expressions fail with `R4001`).
 - Each `let` initializer is validated within the 63-node budget even if unused, and referencing a binding charges its expanded node count so exponential reuse fails cleanly with `R4003`.
 - The original scalar function body stays intact for `@noalloc` verification.
-- The generated module `mod <name>` keeps `EXPR`, `run(a, b, out)`, and `dispatch(target, a, b, out)` (`Auto`/`Cpu` stay on CPU to preserve subnormals; `Metal` delegates to `compute::dispatch`). Instead of routing each lane through a function-pointer variable, `run` uses a zero-cost signature check (`let _: fn(f32, f32) -> f32 = super::<name>;`) and calls `super::<name>(x, y)` directly. In `rumc --profile performance --emit llvm-ir` on `blend`, LLVM inlined the kernel directly into the loop body with strict IEEE-754 `fsub`/`fmul`/`fadd`/`fneg` instructions and no indirect call (no `fast`, `contract`, `reassoc`, or `@llvm.fma`; that particular `zip` loop remained scalar in the inspected IR).
+- The generated module `mod <name>` keeps `EXPR`, `#[inline] run(a, b, out)`, and `#[inline] dispatch(target, a, b, out)` (`Auto`/`Cpu` stay on CPU to preserve subnormals; `Metal` delegates to `compute::dispatch`). Instead of routing each lane through a function-pointer variable, `run` uses a zero-cost signature check (`let _: fn(f32, f32) -> f32 = super::<name>;`) and calls `super::<name>(a[i], b[i])` directly over `0..n`. In `rumc --profile performance --emit llvm-ir` on `blend`, LLVM inlined the kernel directly into the loop body with strict IEEE-754 `fsub`/`fmul`/`fadd`/`fneg` instructions and no indirect call (no `fast`, `contract`, `reassoc`, or `@llvm.fma`).
 
 ### Dynamic CPU and Metal execution (Rum 1.0.0)
 
 - `dispatch(target, expr, a, b, dst)` uses the default configuration. Empty arrays return `Cpu`.
-- The dynamic CPU path uses allocation-free slice loops for copies, `Const`, `Neg` of a leaf/constant, and simple `A op B` trees, and a scalar evaluator for other expressions below 16 lanes.
-- Larger nested expressions run in fixed-width 256-lane tiles (`TILE = 256`, processed with `chunks_exact(256)` over `[f32; 256]` arrays, plus a short slice tail loop). `schedule()` supports up to `MAX_OPS = 62` operations, deduplicates identical subexpressions (comparing `Const` by `f32::to_bits()` so `+0.0` and `-0.0` stay distinct), and assigns reusable scratch slots via last-use liveness. Slot `0` aliases `out`, so chains and single-live-value DAGs touch zero stack scratch rows, and the 63-node bound guarantees at most `MAX_SCRATCH = 20` scratch rows (20 KiB worst case; 0–4 KiB for typical expressions) instead of always allocating and zeroing 31 rows. Dispatching `tiled_with::<S>` specializes stack depth across `0`, `1`, `4`, `8`, and `20` rows. Fast-math, FMA contraction, and reassociation remain disabled.
+- The dynamic CPU path uses allocation-free slice loops for copies, `Const`, `Neg` of a leaf/constant, and simple `A op B` trees, a scalar evaluator for other expressions below 16 lanes, and a compact `SMALL_TILE = 64` path (`exec_small`) for 16–511 lanes.
+- Larger nested expressions run in fixed-width 512-lane tiles (`TILE = 512`, processed with `chunks_exact(512)` over `[f32; 512]` arrays via outlined `#[inline(never)]` tile kernels, plus a short slice tail loop). `schedule()` supports up to `MAX_OPS = 62` operations, deduplicates identical subexpressions (comparing `Const` by `f32::to_bits()` so `+0.0` and `-0.0` stay distinct), fuses greedy single-use 2-op binary chains (`InstKind::FusedL`: `op2(op1(a, b), c)` and `InstKind::FusedR`: `op2(c, op1(a, b))`, halving L1 scratch traffic on deep DAGs while remaining 100% safe Rust and strictly bit-exact IEEE-754 with no FMA contraction), and assigns reusable scratch slots via last-use liveness. Slot `0` aliases `out`, so chains and single-live-value DAGs touch zero stack scratch rows, and the 63-node bound guarantees at most `MAX_SCRATCH = 20` scratch rows (with fallback to unfused scheduling if fusion would exceed `MAX_SCRATCH`). `tiled_with::<S>` allocates stack depth across `0`, `1`, `4`, `8`, and `20` rows and forwards to a single shared `exec_tiled` driver, keeping generated LLVM IR compact. Fast-math, FMA contraction, and reassociation remain disabled.
 - Explicit Metal requests accept Metal arithmetic, including flushing subnormal values to zero on arithmetic (a hardware probe multiplying `f32::MIN_POSITIVE` by `0.5` produced zero on the tested GPU). Constants emit `as_type<float>(0x{:08x}u)` and `Neg` emits `as_type<float>(as_type<uint>(...)^0x80000000u)` so constant bit patterns (including `-0.0`) and sign-bit flips match IEEE-754 bitwise even on zeros and subnormals. Fast math and contraction remain disabled (`#pragma clang fp contract(off)` and `setFastMathEnabled: 0`). Exact equality on arbitrary inputs across devices is not guaranteed.
 - `Auto` preserves host arithmetic by default. With explicit `allow_flush_to_zero: true`, it attempts Metal when `unique_operations * lanes > 12_000_000 + 20 * lanes` (unchanged from 0.2). It falls back to CPU on returned errors. Explicit `Metal` returns errors for nonempty work if unavailable.
 - `Config.max_device_bytes` bounds the three payloads together at runtime, excluding allocator padding, host memory, compilation, queue, and driver overhead. `Config.workgroup` overrides the default pipeline execution width, subject to the pipeline limit (`0` or `> maxTotalThreadsPerThreadgroup` returns `Capacity`).
@@ -62,63 +62,61 @@ All 16 tests passed in both dev and `-O` builds with `REQUIRE_METAL=1` (15 passe
 
 ### CPU tiled-planner measurements for 1.0.0 (`benchmarks/compute02.rs`)
 
-Apple M1 Max, macOS 27.2.1 (26B131), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `-O`. Each binary was run once to warm CPU frequency before capturing medians over timed repetitions. Compare `8fe29d3` (0.2 baseline: 64-lane dynamic slices, 31 fixed scratch rows) vs 1.0.0 (`TILE = 256` fixed `[f32; 256]` arrays, last-use slot reuse with slot `0` aliasing `out`).
+Apple M1 Max, macOS 27.2.1 (`macOS-27.2.1-arm64`), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `-O`. Compare `8fe29d3` (0.2 baseline: 64-lane dynamic slices, 31 fixed scratch rows) vs final 1.0.0 (`TILE = 512`, greedy single-use 2-op fusion `FusedL`/`FusedR`, outlined tile kernels, last-use slot reuse with slot `0` aliasing `out`).
 
-| Kernel | Lanes | 0.2 baseline µs | 1.0.0 (`TILE=256`) µs | Change |
+| Kernel | Lanes | 0.2 baseline µs | 1.0.0 (fused `TILE=512`) µs | Change |
 |---|---:|---:|---:|---:|
-| `add` | 63 | 0.04 | 0.00 | - |
-| `tree` | 63 | 0.38 | 0.46 | +21.1% |
-| `shared31` | 63 | 0.50 | 0.58 | +16.0% |
-| `horner15` | 63 | 0.46 | 0.62 | +34.8% |
-| `balanced15` | 63 | 0.46 | 0.75 | +63.0% |
-| `comb31` | 63 | 1.04 | 1.38 | +32.7% |
-| `balanced31` | 63 | 0.88 | 1.33 | +51.1% |
-| `add` | 1,024 | 0.08 | 0.08 | 0.0% |
-| `tree` | 1,024 | 0.83 | 0.79 | -4.8% |
-| `shared31` | 1,024 | 0.92 | 0.79 | -14.1% |
-| `horner15` | 1,024 | 1.58 | 1.33 | -15.8% |
-| `balanced15` | 1,024 | 1.54 | 1.50 | -2.6% |
-| `comb31` | 1,024 | 3.38 | 3.12 | -7.7% |
-| `balanced31` | 1,024 | 2.83 | 2.75 | -2.8% |
-| `add` | 65,536 | 8.21 | 8.38 | +2.1% |
-| `tree` | 65,536 | 36.67 | 28.42 | -22.5% |
-| `shared31` | 65,536 | 31.42 | 21.29 | -32.2% |
-| `horner15` | 65,536 | 86.46 | 67.04 | -22.5% |
-| `balanced15` | 65,536 | 85.29 | 71.25 | -16.5% |
-| `comb31` | 65,536 | 179.04 | 135.25 | -24.5% |
-| `balanced31` | 65,536 | 148.58 | 126.33 | -15.0% |
-| `add` | 1,048,576 | 133.92 | 128.75 | -3.9% |
-| `tree` | 1,048,576 | 605.21 | 467.38 | -22.8% |
-| `shared31` | 1,048,576 | 526.00 | 352.71 | -32.9% |
-| `horner15` | 1,048,576 | 1,414.42 | 1,082.38 | -23.5% |
-| `balanced15` | 1,048,576 | 1,345.42 | 1,179.08 | -12.4% |
-| `comb31` | 1,048,576 | 2,838.88 | 2,241.58 | -21.0% |
-| `balanced31` | 1,048,576 | 2,434.42 | 2,063.42 | -15.2% |
+| `add` | 63 | 0.04 | 0.04 | 0.0% |
+| `tree` | 63 | 0.38 | 0.88 | +131.6% |
+| `shared31` | 63 | 0.50 | 1.12 | +124.0% |
+| `horner15` | 63 | 0.46 | 1.17 | +154.3% |
+| `balanced15` | 63 | 0.46 | 1.29 | +180.4% |
+| `comb31` | 63 | 1.04 | 2.50 | +140.4% |
+| `balanced31` | 63 | 0.88 | 2.29 | +160.2% |
+| `add` | 1,024 | 0.08 | 0.12 | +50.0% |
+| `tree` | 1,024 | 0.83 | 1.17 | +41.0% |
+| `shared31` | 1,024 | 0.92 | 1.50 | +63.0% |
+| `horner15` | 1,024 | 1.58 | 2.17 | +37.3% |
+| `balanced15` | 1,024 | 1.54 | 2.46 | +59.7% |
+| `comb31` | 1,024 | 3.38 | 4.38 | +29.6% |
+| `balanced31` | 1,024 | 2.83 | 4.38 | +54.8% |
+| `add` | 65,536 | 8.21 | 13.12 | +59.8% |
+| `tree` | 65,536 | 36.67 | **29.62** | **-19.2%** |
+| `shared31` | 65,536 | 31.42 | 32.54 | +3.6% |
+| `horner15` | 65,536 | 86.46 | **76.67** | **-11.3%** |
+| `balanced15` | 65,536 | 85.29 | **75.33** | **-11.7%** |
+| `comb31` | 65,536 | 179.04 | **111.38** | **-37.8% (1.61×)** |
+| `balanced31` | 65,536 | 148.58 | **101.29** | **-31.8% (1.47×)** |
+| `add` | 1,048,576 | 133.92 | **114.17** | **-14.7%** |
+| `tree` | 1,048,576 | 605.21 | **321.08** | **-46.9% (1.88×)** |
+| `shared31` | 1,048,576 | 526.00 | **377.92** | **-28.2% (1.39×)** |
+| `horner15` | 1,048,576 | 1,414.42 | **894.38** | **-36.8% (1.58×)** |
+| `balanced15` | 1,048,576 | 1,345.42 | **938.46** | **-30.2% (1.43×)** |
+| `comb31` | 1,048,576 | 2,838.88 | **1,658.58** | **-41.6% (1.71×)** |
+| `balanced31` | 1,048,576 | 2,434.42 | **1,631.58** | **-33.0% (1.49×)** |
 
-Note on `n=63`: the extra planner/liveness pass (`MAX_OPS = 62`) and fixed `[f32; 256]` stack rows add ~0.08–0.45 µs when only a single short tail tile runs. For `n >= 1,024`, fixed-width tiles and reduced scratch footprint cut nested-kernel time across every benchmark (12–33% faster at 65,536 and 1,048,576 lanes).
-
-Tile-size sweep at `n = 1,048,576` (warmed, medians in µs): `TILE = 64` / `128` / `256` gave `tree` 559.21 / 482.92 / 470.83, `shared31` 436.54 / 355.92 / 359.54, `horner15` 1,289.04 / 1,171.42 / 1,087.21, `balanced15` 1,501.00 / 1,294.62 / 1,167.54, `comb31` 2,630.08 / 2,396.25 / 2,192.12, and `balanced31` 2,709.79 / 2,346.79 / 2,077.08. `TILE = 256` was the measured winner across `{64, 128, 256}` (a reference `TILE = 512` check gave mixed results—slightly faster on `balanced31` at 1,969.58 µs, slower on `horner15` at 1,198.33 µs and `comb31` at 2,252.92 µs—while doubling worst-case stack usage to 40 KiB).
+Note on small arrays (`n <= 1,024`): the richer fusion/liveness planner (`MAX_OPS = 62`) adds ~0.3–1.5 µs of one-time planning overhead per dispatch. At `65,536` and `1,048,576` lanes, 2-op fusion plus `TILE = 512` outlined tile kernels cut memory traffic nearly in half, yielding **1.39×–1.88×** speedups over 0.2 across all six nested shapes at 1M lanes while keeping LLVM IR compact (`~6.7×` smaller than full per-depth monomorphization).
 
 ### Metal cold vs warm dispatch measurements for 1.0.0
 
-Same M1 Max, `rustc 1.101.0 -O`. Warm `runtime/bench.rs` reached 50,905,088 bytes maximum RSS (47,710,832 bytes peak memory footprint); the harness binary occupied 668,600 bytes.
+Same M1 Max, `rustc 1.101.0 -O`.
 
 1. **Cold first call in a fresh process** (`MTLCreateSystemDefaultDevice` + command queue + Metal compiler startup + first shader compile + dispatch):
    - `add`, 1,024 lanes: **38,754.75 µs** (38.75 ms)
    - `add`, 1,048,576 lanes: **31,759.62 µs** (31.76 ms)
    - `tree`, 1,024 lanes: **27,800.62 µs** (27.80 ms)
    - `tree`, 1,048,576 lanes: **39,020.21 µs** (39.02 ms)
-2. **Warm device/queue, uncached distinct shaders** (9 distinct `Const` shaders at 1,024 lanes): **7,940.62 µs [7,476.12, 62,385.12]** median (~7.9 ms to compile a new MSL shader on miss, vs ~911–956 µs in 0.2 when repeatedly asking Metal to compile identical source already warm in the system shader cache).
+2. **Warm device/queue, uncached distinct shaders** (9 distinct `Const` shaders at 1,024 lanes): **7,940.62 µs [7,476.12, 62,385.12]** median (~7.9 ms to compile a new MSL shader on cache miss).
 3. **Warm cached pipeline dispatch** (`runtime/bench.rs`, median [min, max] µs over 9 calls after 2 warmups; pipeline cache hit avoids recompiling, leaving buffer allocation/staging, command encoding, sync, and writeback):
 
 | Kernel | Lanes | CPU µs | Metal µs (cached) | Auto µs |
 |---|---:|---:|---:|---:|
-| `Add` | 1,024 | 0.08 [0.08, 0.12] | 290.92 [201.08, 350.96] | CPU 0.12 [0.08, 0.17] |
-| `Tree` | 1,024 | 1.04 [1.04, 1.25] | 313.92 [214.21, 485.96] | CPU 0.96 [0.92, 1.04] |
-| `Add` | 1,048,576 | 145.08 [133.92, 189.79] | 2,486.96 [2,092.75, 5,087.46] | CPU 152.17 [135.12, 187.00] |
-| `Tree` | 1,048,576 | 457.54 [451.08, 555.62] | 2,201.71 [1,909.75, 3,776.62] | CPU 457.08 [450.00, 461.88] |
+| `Add` | 1,024 | 0.08 [0.08, 0.12] | **223.38** [164.54, 483.42] | CPU 0.12 [0.08, 0.12] |
+| `Tree` | 1,024 | 0.88 [0.79, 0.96] | **212.71** [175.21, 297.50] | CPU 0.88 [0.83, 0.92] |
+| `Add` | 1,048,576 | 188.62 [154.08, 278.42] | 2,433.42 [2,210.17, 4,907.67] | CPU 153.29 [142.46, 198.46] |
+| `Tree` | 1,048,576 | **342.21** [308.88, 403.58] | 2,293.08 [1,901.92, 2,751.96] | CPU **305.00** [301.71, 339.88] |
 
-For 1,024-lane warm calls, caching cuts Metal dispatch time from ~911–956 µs (0.2) to ~291–314 µs (~3.0–3.1x faster on identical repeated shaders, and ~28x faster than compiling a fresh distinct shader at ~7.9 ms). CPU still wins on all four `runtime/bench.rs` cases, so `Auto` selects CPU.
+For 1,024-lane warm calls, pipeline caching cuts Metal dispatch time from ~911–956 µs (0.2) to **213–223 µs** (~4.3× faster on repeated shaders, and ~36× faster than compiling a fresh distinct shader at ~7.9 ms). CPU still wins on all four `runtime/bench.rs` cases (with `Tree` at 1M lanes dropping from 584.75 µs in 0.2 to **305–342 µs**), so `Auto` selects CPU.
 
 ### Historical dispatch measurements for 0.2
 

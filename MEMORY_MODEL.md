@@ -11,8 +11,8 @@ Rum delegates safe-code checking to rustc on the lowered translation unit. Every
 
 This model assumes correct dependencies, compiler, ABI and hardware. It offers no proof about arbitrary unsafe code. Region inference is inherited from Rust. Dedicated arenas, capability types and a new escape analysis remain open work.
 
-## 0.2 safety controls
+## 1.0 safety controls
 
-Unsafe operations inside an unsafe function require an explicit unsafe block. The driver forbids relaxing the unsafe_op_in_unsafe_fn and unconditional_panic lints. The latter catches certain statically evident failures. Dynamic indexing remains checked at runtime.
+Unsafe operations inside an unsafe function require an explicit `unsafe` block. The driver forbids relaxing the `unsafe_op_in_unsafe_fn` and `unconditional_panic` lints. The latter catches certain statically evident failures. Dynamic indexing remains checked at runtime.
 
-Use `rum check --safe`, `rum run --safe` or `rumc FILE.rum --safe` to apply rustc's forbid(unsafe_code) policy to the compiled unit, including embedded Barrel modules. This also excludes some ABI attributes. Rum sets cfg(rum_safe), disables Metal FFI and selects the portable checksum implementation. Generated CPU loops remain available. The flag does not audit the precompiled standard library, enforce a sandbox, or guarantee panic freedom. Check the same configuration you intend to ship. For `rum fix`, --safe continues to select machine-applicable edits.
+Use `rum check --safe`, `rum run --safe`, or `rumc FILE.rum --safe` to apply `rustc`'s `forbid(unsafe_code)` policy to the compiled unit, including embedded Barrel modules. This also excludes some ABI attributes. Rum sets `cfg(rum_safe)`, omits Metal FFI completely, and selects the portable checksum implementation. Generated CPU loops and tiled CPU expression execution remain available with zero `unsafe` code. The flag does not audit the precompiled standard library, enforce a sandbox, or guarantee panic freedom. Check the same configuration you intend to ship. For `rum fix`, `--safe` continues to select machine-applicable edits.

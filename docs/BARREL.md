@@ -1,6 +1,6 @@
 # Barrel
 
-Run Barrel from a Rum package directory. Dependencies are modules. Their public items are visible under the alias chosen in the consuming package. The resolver walks relative paths from each declaring package and detects cycles. This supports sibling packages in one checkout. Each root maintains its own lock. There is no virtual workspace manifest or hosted registry.
+Run Barrel from a Rum package directory (`barrel --version` reports the toolchain version). Dependencies are lowered as public child modules under the alias chosen in the consuming package; see [`examples/imu_pipeline`](../examples/imu_pipeline/README.md) for a complete multi-package example combining Barrel locking, static resource budgets, and `@kernel` stages. The resolver walks relative paths from each declaring package and detects cycles. This supports sibling packages in one checkout. Each root maintains its own lock. There is no virtual workspace manifest or hosted registry.
 
 ## Two local packages
 
