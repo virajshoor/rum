@@ -256,15 +256,20 @@ pub fn lower(f: &ItemFn) -> Result<(Value, TokenStream), Value> {
                 use ::core::primitive::f32;
                 use ::core::result::Result;
                 pub const EXPR: Expr<'static> = #device;
+                #[inline]
                 pub fn run(a:&[f32], b:&[f32], out:&mut [f32]) -> Result<Target,Error> {
-                    if a.len()!=out.len() || b.len()!=out.len() {return Result::Err(Error::Length)}
+                    let n = out.len();
+                    if a.len() != n || b.len() != n {return Result::Err(Error::Length)}
                     // The concrete signature also rejects shadowed non-primitive f32 types.
                     let _:fn(f32,f32)->f32 = super::#name;
-                    for ((&x,&y), dst) in a.iter().zip(b).zip(out) {
-                        *dst=super::#name(x,y);
+                    let a = &a[..n];
+                    let b = &b[..n];
+                    for i in 0..n {
+                        out[i] = super::#name(a[i], b[i]);
                     }
                     Result::Ok(Target::Cpu)
                 }
+                #[inline]
                 pub fn dispatch(target:Target,a:&[f32], b:&[f32], out:&mut [f32]) -> Result<Target,Error> {
                     match target {
                         Target::Cpu | Target::Auto => run(a,b,out),

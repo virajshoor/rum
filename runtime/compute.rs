@@ -55,15 +55,30 @@ impl Expr<'_> {
     }
 
     #[cfg(all(target_os = "macos", not(rum_safe)))]
-    fn emit(self) -> String {
+    fn emit_into(self, out: &mut String) {
+        use ::std::fmt::Write as _;
         match self {
-            A => "a[i]".into(),
-            B => "b[i]".into(),
-            Const(v) => ::std::format!("as_type<float>(0x{:08x}u)", v.to_bits()),
-            Neg(x) => ::std::format!("as_type<float>(as_type<uint>({})^0x80000000u)", x.emit()),
-            Add(l, r) => ::std::format!("({}+{})", l.emit(), r.emit()),
-            Sub(l, r) => ::std::format!("({}-{})", l.emit(), r.emit()),
-            Mul(l, r) => ::std::format!("({}*{})", l.emit(), r.emit()),
+            A => out.push_str("a[i]"),
+            B => out.push_str("b[i]"),
+            Const(v) => {
+                let _ = write!(out, "as_type<float>(0x{:08x}u)", v.to_bits());
+            }
+            Neg(x) => {
+                out.push_str("as_type<float>(as_type<uint>(");
+                x.emit_into(out);
+                out.push_str(")^0x80000000u)");
+            }
+            Add(l, r) | Sub(l, r) | Mul(l, r) => {
+                out.push('(');
+                l.emit_into(out);
+                out.push(match self {
+                    Add(..) => '+',
+                    Sub(..) => '-',
+                    _ => '*',
+                });
+                r.emit_into(out);
+                out.push(')');
+            }
         }
     }
 }
@@ -81,6 +96,9 @@ const MAX_SCRATCH: usize = 20;
 // cuts 1M-lane DAG time by ~18-24% vs TILE=64 while keeping typical 0-4 row
 // working sets (<= 4 KiB) hot in L1 and worst-case 20 rows at 20 KiB.
 const TILE: usize = 256;
+// Compact scratch row width for short slices (n <= 64) to avoid zeroing
+// unused 256-lane rows when no full TILE chunk executes.
+const SMALL_TILE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -281,7 +299,6 @@ macro_rules! for_bin_op {
     };
 }
 
-#[inline(always)]
 fn eval_tile_bin_disjoint(
     op: Op,
     dst: &mut [f32; TILE],
@@ -355,7 +372,6 @@ fn eval_tile_bin_disjoint(
     }
 }
 
-#[inline(always)]
 fn eval_tile_bin_self_l(op: Op, dst: &mut [f32; TILE], rhs: ValRef<'_, [f32; TILE]>) {
     match rhs {
         ValRef::Vec(r) => match op {
@@ -397,7 +413,6 @@ fn eval_tile_bin_self_l(op: Op, dst: &mut [f32; TILE], rhs: ValRef<'_, [f32; TIL
     }
 }
 
-#[inline(always)]
 fn eval_tile_bin_self_r(op: Op, dst: &mut [f32; TILE], lhs: ValRef<'_, [f32; TILE]>) {
     match lhs {
         ValRef::Vec(l) => match op {
@@ -439,7 +454,6 @@ fn eval_tile_bin_self_r(op: Op, dst: &mut [f32; TILE], lhs: ValRef<'_, [f32; TIL
     }
 }
 
-#[inline(always)]
 fn eval_tile_bin_self_both(op: Op, dst: &mut [f32; TILE]) {
     match op {
         Op::Add => {
@@ -461,29 +475,13 @@ fn eval_tile_bin_self_both(op: Op, dst: &mut [f32; TILE]) {
     }
 }
 
-#[inline(always)]
-fn resolve_out_other<'a>(
-    v: SlotVal,
-    x: &'a [f32; TILE],
-    y: &'a [f32; TILE],
-    rows: &'a [[f32; TILE]],
-) -> ValRef<'a, [f32; TILE]> {
-    match v {
-        SlotVal::A => ValRef::Vec(x),
-        SlotVal::B => ValRef::Vec(y),
-        SlotVal::Const(bits) => ValRef::Scalar(f32::from_bits(bits)),
-        SlotVal::Slot(0) => unreachable!(),
-        SlotVal::Slot(s) => ValRef::Vec(&rows[s as usize - 1]),
-    }
-}
-
-#[inline(always)]
-fn resolve_row_other<'a>(
+#[inline]
+fn resolve_tile<'a>(
     v: SlotVal,
     dst: u8,
     x: &'a [f32; TILE],
     y: &'a [f32; TILE],
-    out: &'a [f32; TILE],
+    out_ro: Option<&'a [f32; TILE]>,
     before: &'a [[f32; TILE]],
     after: &'a [[f32; TILE]],
 ) -> ValRef<'a, [f32; TILE]> {
@@ -491,13 +489,13 @@ fn resolve_row_other<'a>(
         SlotVal::A => ValRef::Vec(x),
         SlotVal::B => ValRef::Vec(y),
         SlotVal::Const(bits) => ValRef::Scalar(f32::from_bits(bits)),
-        SlotVal::Slot(0) => ValRef::Vec(out),
+        SlotVal::Slot(0) => ValRef::Vec(out_ro.unwrap()),
+        SlotVal::Slot(s) if dst == 0 => ValRef::Vec(&after[s as usize - 1]),
         SlotVal::Slot(s) if s < dst => ValRef::Vec(&before[s as usize - 1]),
         SlotVal::Slot(s) => ValRef::Vec(&after[(s - dst - 1) as usize]),
     }
 }
 
-#[inline(always)]
 fn eval_inst_tile(
     inst: Inst,
     x: &[f32; TILE],
@@ -508,79 +506,58 @@ fn eval_inst_tile(
     let dst = inst.dst;
     let l_is_dst = matches!(inst.lhs, SlotVal::Slot(s) if s == dst);
     let r_is_dst = matches!(inst.rhs, SlotVal::Slot(s) if s == dst);
-    if dst == 0 {
-        if inst.op == Op::Neg {
-            if l_is_dst {
-                for v in out.iter_mut() {
-                    *v = -*v;
-                }
-            } else {
-                match resolve_out_other(inst.lhs, x, y, rows) {
-                    ValRef::Vec(src) => {
-                        for k in 0..TILE {
-                            out[k] = -src[k];
-                        }
-                    }
-                    ValRef::Scalar(c) => out.fill(-c),
-                }
-            }
-        } else if l_is_dst && r_is_dst {
-            eval_tile_bin_self_both(inst.op, out);
-        } else if l_is_dst {
-            let r = resolve_out_other(inst.rhs, x, y, rows);
-            eval_tile_bin_self_l(inst.op, out, r);
-        } else if r_is_dst {
-            let l = resolve_out_other(inst.lhs, x, y, rows);
-            eval_tile_bin_self_r(inst.op, out, l);
-        } else {
-            let l = resolve_out_other(inst.lhs, x, y, rows);
-            let r = resolve_out_other(inst.rhs, x, y, rows);
-            eval_tile_bin_disjoint(inst.op, out, l, r);
-        }
+    let (target, before, after, out_ro): (
+        &mut [f32; TILE],
+        &[[f32; TILE]],
+        &[[f32; TILE]],
+        Option<&[f32; TILE]>,
+    ) = if dst == 0 {
+        (out, &[], rows, None)
     } else {
         let idx = dst as usize - 1;
         let (before, mid) = rows.split_at_mut(idx);
         let (target, after) = mid.split_first_mut().unwrap();
-        if inst.op == Op::Neg {
-            if l_is_dst {
-                for v in target.iter_mut() {
-                    *v = -*v;
-                }
-            } else {
-                match resolve_row_other(inst.lhs, dst, x, y, out, before, after) {
-                    ValRef::Vec(src) => {
-                        for k in 0..TILE {
-                            target[k] = -src[k];
-                        }
-                    }
-                    ValRef::Scalar(c) => target.fill(-c),
-                }
+        (target, before, after, Some(out))
+    };
+    if inst.op == Op::Neg {
+        if l_is_dst {
+            for v in target.iter_mut() {
+                *v = -*v;
             }
-        } else if l_is_dst && r_is_dst {
-            eval_tile_bin_self_both(inst.op, target);
-        } else if l_is_dst {
-            let r = resolve_row_other(inst.rhs, dst, x, y, out, before, after);
-            eval_tile_bin_self_l(inst.op, target, r);
-        } else if r_is_dst {
-            let l = resolve_row_other(inst.lhs, dst, x, y, out, before, after);
-            eval_tile_bin_self_r(inst.op, target, l);
         } else {
-            let l = resolve_row_other(inst.lhs, dst, x, y, out, before, after);
-            let r = resolve_row_other(inst.rhs, dst, x, y, out, before, after);
-            eval_tile_bin_disjoint(inst.op, target, l, r);
+            match resolve_tile(inst.lhs, dst, x, y, out_ro, before, after) {
+                ValRef::Vec(src) => {
+                    for k in 0..TILE {
+                        target[k] = -src[k];
+                    }
+                }
+                ValRef::Scalar(c) => target.fill(-c),
+            }
         }
+    } else if l_is_dst && r_is_dst {
+        eval_tile_bin_self_both(inst.op, target);
+    } else if l_is_dst {
+        let r = resolve_tile(inst.rhs, dst, x, y, out_ro, before, after);
+        eval_tile_bin_self_l(inst.op, target, r);
+    } else if r_is_dst {
+        let l = resolve_tile(inst.lhs, dst, x, y, out_ro, before, after);
+        eval_tile_bin_self_r(inst.op, target, l);
+    } else {
+        let l = resolve_tile(inst.lhs, dst, x, y, out_ro, before, after);
+        let r = resolve_tile(inst.rhs, dst, x, y, out_ro, before, after);
+        eval_tile_bin_disjoint(inst.op, target, l, r);
     }
 }
 
-fn resolve_slice<'a>(
+fn resolve_slice<'a, const N: usize>(
     v: SlotVal,
     dst: u8,
     n: usize,
     x: &'a [f32],
     y: &'a [f32],
     out_s: &'a [f32],
-    before: &'a [[f32; TILE]],
-    after: &'a [[f32; TILE]],
+    before: &'a [[f32; N]],
+    after: &'a [[f32; N]],
 ) -> ValRef<'a, [f32]> {
     match v {
         SlotVal::A => ValRef::Vec(x),
@@ -593,101 +570,103 @@ fn resolve_slice<'a>(
     }
 }
 
-fn eval_inst_slice(inst: Inst, x: &[f32], y: &[f32], out: &mut [f32], rows: &mut [[f32; TILE]]) {
+fn eval_inst_slice<const N: usize>(
+    inst: Inst,
+    x: &[f32],
+    y: &[f32],
+    out: &mut [f32],
+    rows: &mut [[f32; N]],
+) {
     let n = out.len();
     let dst = inst.dst;
     let l_is_dst = matches!(inst.lhs, SlotVal::Slot(s) if s == dst);
     let r_is_dst = matches!(inst.rhs, SlotVal::Slot(s) if s == dst);
-    let exec_slice =
-        |target: &mut [f32], before: &[[f32; TILE]], after: &[[f32; TILE]], out_ro: &[f32]| {
-            if inst.op == Op::Neg {
-                if l_is_dst {
-                    for v in target.iter_mut() {
-                        *v = -*v;
-                    }
-                } else {
-                    match resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after) {
-                        ValRef::Vec(src) => {
-                            for (d, &s) in target.iter_mut().zip(src) {
-                                *d = -s;
-                            }
-                        }
-                        ValRef::Scalar(c) => target.fill(-c),
+    let (target, before, after, out_ro): (&mut [f32], &[[f32; N]], &[[f32; N]], &[f32]) =
+        if dst == 0 {
+            (out, &[], rows, &[])
+        } else {
+            let idx = dst as usize - 1;
+            let (before, mid) = rows.split_at_mut(idx);
+            let (target, after) = mid.split_first_mut().unwrap();
+            (&mut target[..n], before, after, out)
+        };
+    if inst.op == Op::Neg {
+        if l_is_dst {
+            for v in target.iter_mut() {
+                *v = -*v;
+            }
+        } else {
+            match resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after) {
+                ValRef::Vec(src) => {
+                    for (d, &s) in target.iter_mut().zip(src) {
+                        *d = -s;
                     }
                 }
-                return;
+                ValRef::Scalar(c) => target.fill(-c),
             }
-            if l_is_dst && r_is_dst {
-                for_bin_op!(inst.op, |f, _r| {
-                    for v in target.iter_mut() {
-                        *v = f(*v, *v);
-                    }
-                });
-            } else if l_is_dst {
-                let r = resolve_slice(inst.rhs, dst, n, x, y, out_ro, before, after);
-                for_bin_op!(inst.op, |f, _r| match r {
-                    ValRef::Vec(rv) => {
-                        for (v, &y) in target.iter_mut().zip(rv) {
-                            *v = f(*v, y);
-                        }
-                    }
-                    ValRef::Scalar(c) => {
-                        for v in target.iter_mut() {
-                            *v = f(*v, c);
-                        }
-                    }
-                });
-            } else if r_is_dst {
-                let l = resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after);
-                for_bin_op!(inst.op, |f, _r| match l {
-                    ValRef::Vec(lv) => {
-                        for (v, &x) in target.iter_mut().zip(lv) {
-                            *v = f(x, *v);
-                        }
-                    }
-                    ValRef::Scalar(c) => {
-                        for v in target.iter_mut() {
-                            *v = f(c, *v);
-                        }
-                    }
-                });
-            } else {
-                let l = resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after);
-                let r = resolve_slice(inst.rhs, dst, n, x, y, out_ro, before, after);
-                for_bin_op!(inst.op, |f, _r| match (l, r) {
-                    (ValRef::Vec(lv), ValRef::Vec(rv)) => {
-                        for ((v, &u), &w) in target.iter_mut().zip(lv).zip(rv) {
-                            *v = f(u, w);
-                        }
-                    }
-                    (ValRef::Vec(lv), ValRef::Scalar(c)) => {
-                        for (v, &u) in target.iter_mut().zip(lv) {
-                            *v = f(u, c);
-                        }
-                    }
-                    (ValRef::Scalar(c), ValRef::Vec(rv)) => {
-                        for (v, &w) in target.iter_mut().zip(rv) {
-                            *v = f(c, w);
-                        }
-                    }
-                    (ValRef::Scalar(u), ValRef::Scalar(w)) => target.fill(f(u, w)),
-                });
+        }
+        return;
+    }
+    if l_is_dst && r_is_dst {
+        for_bin_op!(inst.op, |f, _r| {
+            for v in target.iter_mut() {
+                *v = f(*v, *v);
             }
-        };
-    if dst == 0 {
-        let empty: [[f32; TILE]; 0] = [];
-        exec_slice(out, &empty, rows, &[]);
+        });
+    } else if l_is_dst {
+        let r = resolve_slice(inst.rhs, dst, n, x, y, out_ro, before, after);
+        for_bin_op!(inst.op, |f, _r| match r {
+            ValRef::Vec(rv) => {
+                for (v, &y) in target.iter_mut().zip(rv) {
+                    *v = f(*v, y);
+                }
+            }
+            ValRef::Scalar(c) => {
+                for v in target.iter_mut() {
+                    *v = f(*v, c);
+                }
+            }
+        });
+    } else if r_is_dst {
+        let l = resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after);
+        for_bin_op!(inst.op, |f, _r| match l {
+            ValRef::Vec(lv) => {
+                for (v, &x) in target.iter_mut().zip(lv) {
+                    *v = f(x, *v);
+                }
+            }
+            ValRef::Scalar(c) => {
+                for v in target.iter_mut() {
+                    *v = f(c, *v);
+                }
+            }
+        });
     } else {
-        let idx = dst as usize - 1;
-        let (before, mid) = rows.split_at_mut(idx);
-        let (target, after) = mid.split_first_mut().unwrap();
-        exec_slice(&mut target[..n], before, after, out);
+        let l = resolve_slice(inst.lhs, dst, n, x, y, out_ro, before, after);
+        let r = resolve_slice(inst.rhs, dst, n, x, y, out_ro, before, after);
+        for_bin_op!(inst.op, |f, _r| match (l, r) {
+            (ValRef::Vec(lv), ValRef::Vec(rv)) => {
+                for ((v, &u), &w) in target.iter_mut().zip(lv).zip(rv) {
+                    *v = f(u, w);
+                }
+            }
+            (ValRef::Vec(lv), ValRef::Scalar(c)) => {
+                for (v, &u) in target.iter_mut().zip(lv) {
+                    *v = f(u, c);
+                }
+            }
+            (ValRef::Scalar(c), ValRef::Vec(rv)) => {
+                for (v, &w) in target.iter_mut().zip(rv) {
+                    *v = f(c, w);
+                }
+            }
+            (ValRef::Scalar(u), ValRef::Scalar(w)) => target.fill(f(u, w)),
+        });
     }
 }
 
-fn tiled_with<const S: usize>(plan: &Plan, a: &[f32], b: &[f32], dst: &mut [f32]) {
-    let mut rows = [[0.0f32; TILE]; S];
-    let insts = &plan.insts[..plan.len];
+#[inline(never)]
+fn exec_tiled(insts: &[Inst], a: &[f32], b: &[f32], dst: &mut [f32], rows: &mut [[f32; TILE]]) {
     let mut xa = a.chunks_exact(TILE);
     let mut yb = b.chunks_exact(TILE);
     let mut zout = dst.chunks_exact_mut(TILE);
@@ -696,7 +675,7 @@ fn tiled_with<const S: usize>(plan: &Plan, a: &[f32], b: &[f32], dst: &mut [f32]
         let y: &[f32; TILE] = y.try_into().unwrap();
         let out: &mut [f32; TILE] = out.try_into().unwrap();
         for &inst in insts {
-            eval_inst_tile(inst, x, y, out, &mut rows);
+            eval_inst_tile(inst, x, y, out, rows);
         }
     }
     let out_rem = zout.into_remainder();
@@ -704,31 +683,60 @@ fn tiled_with<const S: usize>(plan: &Plan, a: &[f32], b: &[f32], dst: &mut [f32]
         let x_rem = xa.remainder();
         let y_rem = yb.remainder();
         for &inst in insts {
-            eval_inst_slice(inst, x_rem, y_rem, out_rem, &mut rows);
+            eval_inst_slice(inst, x_rem, y_rem, out_rem, rows);
         }
     }
 }
 
-fn tiled(expr: Expr<'_>, a: &[f32], b: &[f32], dst: &mut [f32]) {
-    let plan = schedule(expr);
-    match plan.scratch_rows {
-        0 => tiled_with::<0>(&plan, a, b, dst),
-        1 => tiled_with::<1>(&plan, a, b, dst),
-        2..=4 => tiled_with::<4>(&plan, a, b, dst),
-        5..=8 => tiled_with::<8>(&plan, a, b, dst),
-        _ => tiled_with::<MAX_SCRATCH>(&plan, a, b, dst),
+#[inline(never)]
+fn exec_small(
+    insts: &[Inst],
+    a: &[f32],
+    b: &[f32],
+    dst: &mut [f32],
+    rows: &mut [[f32; SMALL_TILE]],
+) {
+    for &inst in insts {
+        eval_inst_slice(inst, a, b, dst, rows);
     }
 }
 
-fn cpu(expr: Expr<'_>, a: &[f32], b: &[f32], dst: &mut [f32]) {
+#[inline(never)]
+fn tiled_with<const S: usize>(plan: &Plan, a: &[f32], b: &[f32], dst: &mut [f32]) {
+    let insts = &plan.insts[..plan.len];
+    if a.len() <= SMALL_TILE {
+        let mut rows = [[0.0f32; SMALL_TILE]; S];
+        exec_small(insts, a, b, dst, &mut rows);
+    } else {
+        let mut rows = [[0.0f32; TILE]; S];
+        exec_tiled(insts, a, b, dst, &mut rows);
+    }
+}
+
+fn tiled_plan(plan: &Plan, a: &[f32], b: &[f32], dst: &mut [f32]) {
+    match plan.scratch_rows {
+        0 => tiled_with::<0>(plan, a, b, dst),
+        1 => tiled_with::<1>(plan, a, b, dst),
+        2..=4 => tiled_with::<4>(plan, a, b, dst),
+        5..=8 => tiled_with::<8>(plan, a, b, dst),
+        _ => tiled_with::<MAX_SCRATCH>(plan, a, b, dst),
+    }
+}
+
+fn cpu(expr: Expr<'_>, plan: Option<Plan>, a: &[f32], b: &[f32], dst: &mut [f32]) {
     fn map1(src: &[f32], dst: &mut [f32], f: impl Fn(f32) -> f32) {
-        for (&x, out) in src.iter().zip(dst) {
-            *out = f(x);
+        let n = dst.len();
+        let src = &src[..n];
+        for i in 0..n {
+            dst[i] = f(src[i]);
         }
     }
     fn map(a: &[f32], b: &[f32], dst: &mut [f32], f: impl Fn(f32, f32) -> f32) {
-        for ((&x, &y), out) in a.iter().zip(b).zip(dst) {
-            *out = f(x, y);
+        let n = dst.len();
+        let a = &a[..n];
+        let b = &b[..n];
+        for i in 0..n {
+            dst[i] = f(a[i], b[i]);
         }
     }
     match expr {
@@ -742,7 +750,10 @@ fn cpu(expr: Expr<'_>, a: &[f32], b: &[f32], dst: &mut [f32]) {
         Sub(A, B) => map(a, b, dst, |x, y| x - y),
         Mul(A, B) => map(a, b, dst, |x, y| x * y),
         _ if a.len() < 16 => map(a, b, dst, |x, y| expr.eval(x, y)),
-        _ => tiled(expr, a, b, dst),
+        _ => {
+            let plan = plan.unwrap_or_else(|| schedule(expr));
+            tiled_plan(&plan, a, b, dst);
+        }
     }
 }
 
@@ -794,19 +805,17 @@ pub fn dispatch_with(
     let ops = expr.validate(&mut 63)?;
     // M1 Max measurements: ~0.08 ns per tiled CPU op, ~1 ms setup
     // and ~1.6 ns per lane on Metal. Count shared subexpressions once.
-    let prefer_device = || {
-        if ops <= 20 {
-            return false;
-        }
-        let unique = schedule(expr).len;
-        let work = unique.saturating_mul(a.len());
+    let mut cached_plan: Option<Plan> = None;
+    let prefer_device = if target == Target::Auto && config.allow_flush_to_zero && ops > 20 {
+        let plan = schedule(expr);
+        let work = plan.len.saturating_mul(a.len());
         let cost = 12_000_000usize.saturating_add(a.len().saturating_mul(20));
+        cached_plan = Some(plan);
         work > cost
+    } else {
+        false
     };
-    if !a.is_empty()
-        && (target == Target::Metal
-            || target == Target::Auto && config.allow_flush_to_zero && prefer_device())
-    {
+    if !a.is_empty() && (target == Target::Metal || prefer_device) {
         let result = if a
             .len()
             .checked_mul(12)
@@ -830,7 +839,7 @@ pub fn dispatch_with(
             _ => {}
         }
     }
-    cpu(expr, a, b, dst);
+    cpu(expr, cached_plan, a, b, dst);
     Ok(Target::Cpu)
 }
 
@@ -989,15 +998,17 @@ pub(super) mod metal {
             if bytes > limit || bytes.saturating_mul(3) as u64 > free {
                 return Err(Capacity);
             }
-            let pos = cache.pipelines.iter().position(|(k, _)| k == source);
+            // Search from the back so MRU repeated-kernel hits finish in O(1)
+            // without shifting the Vec.
+            let pos = cache.pipelines.iter().rposition(|(k, _)| k == source);
             let (state, exec_width, max_tg) = if let Some(idx) = pos {
-                let entry = cache.pipelines.remove(idx);
-                let dev_pair = (
-                    retain_owned(entry.1.state.0),
-                    entry.1.exec_width,
-                    entry.1.max_tg,
-                );
-                cache.pipelines.push(entry);
+                let last = cache.pipelines.len() - 1;
+                if idx != last {
+                    let entry = cache.pipelines.remove(idx);
+                    cache.pipelines.push(entry);
+                }
+                let entry = &cache.pipelines[last].1;
+                let dev_pair = (retain_owned(entry.state.0), entry.exec_width, entry.max_tg);
                 #[cfg(test)]
                 {
                     cache.hits += 1;
@@ -1038,20 +1049,11 @@ pub(super) mod metal {
         use Error::*;
         let n = u32::try_from(a.len()).map_err(|_| Capacity)?;
         let bytes = ::std::mem::size_of_val(a);
-        let source = ::std::format!(
-            r#"
-#include <metal_stdlib>
-#pragma clang fp contract(off)
-using namespace metal;
-kernel void rum(device const float* a [[buffer(0)]],
-                device const float* b [[buffer(1)]],
-                device float* out [[buffer(2)]],
-                constant uint& n [[buffer(3)]],
-                uint i [[thread_position_in_grid]]) {{
-    if(i<n) out[i]={};
-}}"#,
-            expr.emit()
-        );
+        const HEADER: &str = "\n#include <metal_stdlib>\n#pragma clang fp contract(off)\nusing namespace metal;\nkernel void rum(device const float* a [[buffer(0)]],\n                device const float* b [[buffer(1)]],\n                device float* out [[buffer(2)]],\n                constant uint& n [[buffer(3)]],\n                uint i [[thread_position_in_grid]]) {\n    if(i<n) out[i]=";
+        let mut source = String::with_capacity(HEADER.len() + 256);
+        source.push_str(HEADER);
+        expr.emit_into(&mut source);
+        source.push_str(";\n}");
 
         // Cached handles are retained before releasing the mutex, so all
         // objects outlive completion even if evicted concurrently. The three
