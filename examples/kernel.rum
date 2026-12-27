@@ -1,0 +1,10 @@
+@kernel
+@noalloc
+fn energy(x: f32, y: f32) -> f32 = x * x + y * y;
+
+fn main() {
+    let mut out = [0.0; 3];
+    energy::run(&[3., 5., 8.], &[4., 12., 15.], &mut out).unwrap();
+    assert_eq!(out, [25., 169., 289.]);
+    println!("{out:?}");
+}

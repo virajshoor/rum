@@ -129,7 +129,7 @@ impl LspServer {
                     },
                     "serverInfo": {
                         "name": "rum-lsp",
-                        "version": "0.1.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 });
                 match id {

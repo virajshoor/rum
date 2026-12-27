@@ -2,7 +2,7 @@
 pub fn portable(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0u64, |n, &b| n.wrapping_add(b as u64))
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(rum_safe), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
 unsafe fn neon(bytes: &[u8]) -> u64 {
     use ::std::arch::aarch64::*;
@@ -14,7 +14,7 @@ unsafe fn neon(bytes: &[u8]) -> u64 {
     }
     n.wrapping_add(portable(it.remainder()))
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(rum_safe), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2(bytes: &[u8]) -> u64 {
     use ::std::arch::x86_64::*;
@@ -33,11 +33,11 @@ unsafe fn avx2(bytes: &[u8]) -> u64 {
         .fold(portable(it.remainder()), u64::wrapping_add)
 }
 pub fn checksum(bytes: &[u8]) -> u64 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(rum_safe), target_arch = "aarch64"))]
     if ::std::arch::is_aarch64_feature_detected!("neon") {
         return unsafe { neon(bytes) };
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(rum_safe), target_arch = "x86_64"))]
     if ::std::is_x86_feature_detected!("avx2") {
         return unsafe { avx2(bytes) };
     }

@@ -10,11 +10,11 @@ type Result<T> = std::result::Result<T, String>;
 const HELP: &str = "Rum • Write once. Run at the hardware's limit.
 rum new NAME | init | clean | fix --safe | --version
 rum build|run|check|lint|test|bench|doc|fmt [FILE.rum] [options] [-- args]
-rum inspect symbol NAME | types | callgraph | ownership | dependencies | resources
+rum inspect symbol NAME | types | callgraph | ownership | dependencies | resources | kernels
 rum analyse --resources|--contracts|--memory
 rumc FILE.rum [--emit ast|hir|header|mir|llvm-ir|asm|obj|metadata|link] [-o PATH]
   --profile dev|performance|size|deterministic   --target native|portable|TRIPLE
-  --format json   --crate-type bin|lib|staticlib|cdylib   -L PATH   -l LIB";
+  --safe (forbid unsafe code)   --format json   --crate-type bin|lib|staticlib|cdylib   -L PATH   -l LIB";
 fn scaffold(root: &Path) -> Result<()> {
     let name = root
         .file_name()
@@ -151,6 +151,11 @@ fn run(compiler: bool) -> Result<()> {
         match a.as_str() {
             "--" => break,
             "--safe" if action == "fix" => positional.push(a),
+            "--safe" if action != "fmt" => flags.extend([
+                "-Funsafe-code".to_owned(),
+                "--cfg".to_owned(),
+                "rum_safe".to_owned(),
+            ]),
             "--profile" => profile = value()?,
             "--target" => target = value()?,
             "--emit" => emit = value()?,
@@ -211,6 +216,7 @@ fn run(compiler: bool) -> Result<()> {
             return Err("rustfmt failed".into());
         }
         let formatted = String::from_utf8(result.stdout).map_err(err)?;
+        let formatted = crate::short::surface(formatted).map_err(err)?;
         frontend(&formatted).map_err(|e| format!("{e:?}"))?;
         return fs::write(path, formatted).map_err(err);
     }
@@ -278,6 +284,8 @@ fn run(compiler: bool) -> Result<()> {
     cmd.args([
         "--edition=2021",
         "-Foverflowing_literals",
+        "-Funsafe-op-in-unsafe-fn",
+        "-Funconditional-panic",
         "--crate-name",
         "rum_unit",
         "--error-format=json",
@@ -469,6 +477,7 @@ fn run(compiler: bool) -> Result<()> {
                 .ok_or("unknown symbol")?
                 .clone(),
             "dependencies" => json!(graph),
+            "kernels" => unit.kernels,
             "resources" | "--resources" | "--contracts" => unit.resources,
             k @ ("ownership" | "--memory" | "types" | "callgraph") => {
                 let field = match k {
@@ -494,7 +503,8 @@ fn run(compiler: bool) -> Result<()> {
             if ast_view {
                 format!("{:#?}", unit.ast)
             } else {
-                json!({"symbols":unit.symbols,"resources":unit.resources}).to_string()
+                json!({"kernels":unit.kernels,"symbols":unit.symbols,"resources":unit.resources})
+                    .to_string()
             },
         );
     }

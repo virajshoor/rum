@@ -2,6 +2,8 @@
 pub mod barrel;
 pub mod contracts;
 pub mod driver;
+mod kernel;
+mod short;
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use serde_json::{json, Value};
@@ -11,6 +13,7 @@ pub struct Unit {
     pub source: String,
     pub ast: syn::File,
     pub resources: Value,
+    pub kernels: Value,
     pub symbols: Value,
 }
 pub fn diagnostic(code: &str, msg: impl ToString, span: proc_macro2::Span) -> Value {
@@ -28,6 +31,25 @@ fn normalize(stream: TokenStream, edits: &mut Vec<(std::ops::Range<usize>, Strin
         if !matches!(token, TokenTree::Punct(p) if p.as_char()=='@') {
             continue;
         }
+        // Only item prefixes start an annotation. Preserve pattern bindings
+        // such as Some(x @ kernel(_)) and macro metavariables.
+        if let [TokenTree::Ident(id), next, ..] = &t[i + 1..] {
+            if !matches!(next,TokenTree::Ident(k) if matches!(k.to_string().as_str(),"fn"|"pub"|"const"|"async"|"unsafe"|"extern"))
+                && !matches!(next,TokenTree::Punct(p) if matches!(p.as_char(),'@'|'#'))
+                && (id == "kernel" || id == "noalloc")
+            {
+                continue;
+            }
+            let attr = match id.to_string().as_str() {
+                "kernel" => Some("kernel]"),
+                "noalloc" => Some("budget(heap=0)]"),
+                _ => None,
+            };
+            if let Some(attr) = attr {
+                edits.push((token.span().byte_range(), "#[".into()));
+                edits.push((id.span().byte_range(), attr.into()));
+            }
+        }
         if let [TokenTree::Ident(id), TokenTree::Group(g), ..] = &t[i + 1..] {
             if id == "budget" && g.delimiter() == proc_macro2::Delimiter::Parenthesis {
                 edits.push((token.span().byte_range(), "#[".into()));
@@ -42,7 +64,7 @@ fn normalize(stream: TokenStream, edits: &mut Vec<(std::ops::Range<usize>, Strin
         }
     }
 }
-pub fn normalized(src: &str) -> Result<String, Vec<Value>> {
+fn attributes(src: &str) -> Result<String, Vec<Value>> {
     let stream = src
         .parse::<TokenStream>()
         .map_err(|e| vec![diagnostic("R0001", &e, e.span())])?;
@@ -52,6 +74,13 @@ pub fn normalized(src: &str) -> Result<String, Vec<Value>> {
     edits.sort_by_key(|x| x.0.start);
     for (r, v) in edits.into_iter().rev() {
         s.replace_range(r, &v)
+    }
+    Ok(s)
+}
+pub fn normalized(src: &str) -> Result<String, Vec<Value>> {
+    let mut s = attributes(src)?;
+    if s.contains('=') {
+        short::expand(&mut s);
     }
     Ok(s)
 }
@@ -74,20 +103,43 @@ impl<'a> Visit<'a> for Index {
 struct Budgets(Vec<proc_macro2::Span>);
 impl<'a> Visit<'a> for Budgets {
     fn visit_attribute(&mut self, a: &'a syn::Attribute) {
-        if a.path().is_ident("budget") {
+        if a.path().is_ident("budget") || a.path().is_ident("kernel") {
             self.0.push(a.span())
         }
     }
 }
 pub fn frontend(src: &str) -> Result<Unit, Vec<Value>> {
-    let mut source = normalized(src)?;
+    let mut source = attributes(src)?;
     let mut ast = syn::parse_str::<syn::File>(&source)
+        .or_else(|e| {
+            if source.contains('=') && short::expand(&mut source) {
+                syn::parse_str(&source)
+            } else {
+                Err(e)
+            }
+        })
         .map_err(|e| vec![diagnostic("R0002", &e, e.span())])?;
     let mut symbols = json!({});
     let mut budgets = Budgets::default();
     budgets.visit_file(&ast);
-    for item in &ast.items {
+    let mut kernels = json!({});
+    let mut generated = String::new();
+    for item in &mut ast.items {
         if let syn::Item::Fn(f) = item {
+            if let Some(i) = f.attrs.iter().position(|a| a.path().is_ident("kernel")) {
+                let attr = f.attrs.remove(i);
+                if !matches!(attr.meta, syn::Meta::Path(_)) {
+                    return Err(vec![diagnostic(
+                        "R4001",
+                        "@kernel takes no options",
+                        attr.span(),
+                    )]);
+                }
+                let (info, tokens) = kernel::lower(f).map_err(|e| vec![e])?;
+                kernels[f.sig.ident.to_string()] = info;
+                generated.push('\n');
+                generated.push_str(&tokens.to_string());
+            }
             let mut index = Index::default();
             index.visit_item_fn(f);
             symbols[f.sig.ident.to_string()] = json!({"signature":f.sig.to_token_stream().to_string(),"line":f.sig.ident.span().start().line,"calls":index.calls,"bindings":index.bindings});
@@ -97,7 +149,11 @@ pub fn frontend(src: &str) -> Result<Unit, Vec<Value>> {
     let mut remaining = Budgets::default();
     remaining.visit_file(&ast);
     for span in remaining.0 {
-        errors.push(diagnostic("R0003", "unsupported budget location", span))
+        errors.push(diagnostic(
+            "R0003",
+            "unsupported budget or kernel location",
+            span,
+        ))
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -110,7 +166,9 @@ pub fn frontend(src: &str) -> Result<Unit, Vec<Value>> {
             .collect::<String>();
         source.replace_range(r, &blank)
     }
+    source.push_str(&generated);
     Ok(Unit {
+        kernels,
         source,
         ast,
         resources,

@@ -281,3 +281,114 @@ fn pinned_checks_invalidate_on_source_and_external_changes() {
     fs::remove_file(aux).unwrap();
     assert!(!check().status.success());
 }
+
+#[test]
+fn kernel_diagnostics() {
+    for (src, code) in [
+        ("@kernel fn f(a:f32,b:f32)->f32{a/b}", "R4002"),
+        ("@kernel fn f(a:f32,b:f32)->f32{other(a,b)}", "R4002"),
+        ("@kernel fn f(a:f32,b:f32)->f32{a+z}", "R4002"),
+        ("@kernel fn f(a:i32,b:f32)->f32{b}", "R4001"),
+        ("@kernel fn f(a:f32,b:f32)->f32{let z=a; z+b}", "R4001"),
+        ("@kernel fn f(a:f32,b:f32)->f32{a+#[cfg(unix)] b}", "R4002"),
+        ("@kernel unsafe fn f(a:f32,b:f32)->f32{a+b}", "R4001"),
+        ("@kernel @kernel fn f(a:f32,b:f32)->f32{a+b}", "R4001"),
+        ("@noalloc fn bad(){let _v=::std::vec![1u8;1];}", "R3003"),
+    ] {
+        let errors = rum_compiler::frontend(src).err().unwrap();
+        assert_eq!(errors[0]["code"], code, "{src}: {errors:?}");
+    }
+    let make = |n| format!("@kernel fn f(a:f32,b:f32)->f32{{{}b}}", "a+".repeat(n));
+    assert_eq!(
+        rum_compiler::frontend(&make(31)).unwrap().kernels["f"]["nodes"],
+        63
+    );
+    assert_eq!(
+        rum_compiler::frontend(&make(32)).err().unwrap()[0]["code"],
+        "R4003"
+    );
+    let pat = "fn f(){match v { x @ kernel(_) => (), _ => () }}";
+    assert_eq!(rum_compiler::normalized(pat).unwrap(), pat);
+}
+
+#[test]
+fn kernel_lowering() {
+    let p = Project::new();
+    p.put(r#"
+@kernel
+@noalloc
+fn combine(x:f32, y:f32)->f32 { (x-y)*(x+y) }
+fn main(){
+    let mut dst=[99.;5];
+    let a=[1.,-2.,0.5,-0.,f32::from_bits(1)];
+    let b=[3.,0.5,1.,0.,1.];
+    assert_eq!(combine::run(&a[..4],&b,&mut dst), Err(compute::Error::Length));
+    assert_eq!(dst,[99.;5]);
+    assert_eq!(combine::run(&[],&[],&mut []),Ok(compute::Target::Cpu));
+    assert_eq!(combine::dispatch(compute::Target::Auto,&a,&b,&mut dst),Ok(compute::Target::Cpu));
+    for i in 0..5 {assert_eq!(dst[i].to_bits(),combine(a[i],b[i]).to_bits());}
+    let mut compare=[0.;5];
+    compute::dispatch(compute::Target::Cpu,combine::EXPR,&a,&b,&mut compare).unwrap();
+    assert_eq!(compare,dst);
+    if std::env::var_os("REQUIRE_METAL").is_some(){
+        assert_eq!(combine::dispatch(compute::Target::Metal,&a,&b,&mut compare),Ok(compute::Target::Metal));
+        assert_eq!(compare,dst);
+    }
+}"#);
+    p.exec(RUM, &["run", "x.rum"], true);
+    let out = p.exec(RUM, &["inspect", "kernels", "x.rum"], true);
+    let ir: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ir["combine"]["nodes"], 7);
+    p.exec(RUM, &["fmt", "x.rum"], true);
+    let formatted = fs::read_to_string(p.0.join("x.rum")).unwrap();
+    assert!(formatted.contains("@kernel") && formatted.contains("@noalloc"));
+    p.exec(RUM, &["fmt", "x.rum"], true);
+    assert_eq!(formatted, fs::read_to_string(p.0.join("x.rum")).unwrap());
+    p.exec(RUM, &["run", "x.rum", "--profile", "performance"], true);
+}
+
+#[test]
+fn safety_flags() {
+    let p = Project::new();
+    p.put("#![allow(unsafe_op_in_unsafe_fn)] unsafe fn read(p:*const u8)->u8{*p} fn main(){}");
+    p.exec(RUM, &["check", "x.rum"], false);
+    p.put("unsafe fn read(p:*const u8)->u8{unsafe{*p}} fn main(){assert_eq!(unsafe{read(&3)},3)}");
+    p.exec(RUM, &["run", "x.rum"], true);
+    p.exec(RUM, &["check", "--safe", "x.rum"], false);
+    p.put("fn main(){println!(\"safe\");}");
+    p.exec(RUM, &["run", "--safe", "x.rum"], true);
+    for example in [
+        include_str!("../examples/kernel.rum"),
+        include_str!("../examples/simd.rum"),
+    ] {
+        p.put(example);
+        p.exec(RUM, &["run", "--safe", "x.rum"], true);
+    }
+    p.put("#![allow(unconditional_panic)] fn main(){let a=[1];println!(\"{}\",a[3]);}");
+    p.exec(RUM, &["check", "x.rum"], false);
+}
+
+#[test]
+fn expression_bodies() {
+    let p = Project::new();
+    let src = r#"
+// Unicode 🥃 and nested delimiters
+@noalloc
+fn square(x:i32)->i32 = x * x;
+fn id<T>(x:T)->T = x;
+fn label()->&'static str = "fn a() = 1;";
+fn main(){
+    assert_eq!(label(),"fn a() = 1;");
+    assert_eq!(id(square(6)),36);
+}
+"#;
+    p.put(src);
+    p.exec(RUM, &["run", "x.rum"], true);
+    p.exec(RUM, &["fmt", "x.rum"], true);
+    p.exec(RUM, &["run", "x.rum"], true);
+    for bad in ["fn f() = ;", "fn f() = 1", "fn f() = 1 2;"] {
+        assert!(rum_compiler::frontend(bad).is_err());
+    }
+    p.put("@noalloc fn f()->u8 = ::std::vec![1u8;1][0]; fn main(){}");
+    p.exec(RUM, &["check", "x.rum"], false);
+}

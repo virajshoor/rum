@@ -49,7 +49,7 @@ impl Expr<'_> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(rum_safe)))]
     fn emit(self) -> String {
         match self {
             A => "a[i]".into(),
@@ -57,6 +57,110 @@ impl Expr<'_> {
             Add(l, r) => ::std::format!("({}+{})", l.emit(), r.emit()),
             Sub(l, r) => ::std::format!("({}-{})", l.emit(), r.emit()),
             Mul(l, r) => ::std::format!("({}*{})", l.emit(), r.emit()),
+        }
+    }
+}
+
+// A validated binary tree with at most 63 nodes has at most 31 operations.
+// Assign each distinct ordered subexpression its own scratch row. Children
+// always precede their parents, so rows are written exactly once per tile.
+const MAX_OPS: usize = 31;
+const TILE: usize = 64;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DagVal {
+    A,
+    B,
+    Node(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DagNode {
+    op: Op,
+    lhs: DagVal,
+    rhs: DagVal,
+}
+
+fn schedule(expr: Expr<'_>) -> ([DagNode; MAX_OPS], usize) {
+    let mut nodes = [DagNode {
+        op: Op::Add,
+        lhs: DagVal::A,
+        rhs: DagVal::A,
+    }; MAX_OPS];
+    let mut len = 0usize;
+
+    fn lower(expr: Expr<'_>, nodes: &mut [DagNode; MAX_OPS], len: &mut usize) -> DagVal {
+        let (op, l, r) = match expr {
+            A => return DagVal::A,
+            B => return DagVal::B,
+            Add(l, r) => (Op::Add, *l, *r),
+            Sub(l, r) => (Op::Sub, *l, *r),
+            Mul(l, r) => (Op::Mul, *l, *r),
+        };
+        let lhs = lower(l, nodes, len);
+        let rhs = lower(r, nodes, len);
+        let node = DagNode { op, lhs, rhs };
+        for (idx, existing) in nodes[..*len].iter().enumerate() {
+            if *existing == node {
+                return DagVal::Node(idx as u8);
+            }
+        }
+        let idx = *len;
+        nodes[idx] = node;
+        *len = idx + 1;
+        DagVal::Node(idx as u8)
+    }
+
+    lower(expr, &mut nodes, &mut len);
+
+    (nodes, len)
+}
+
+fn tiled(expr: Expr<'_>, a: &[f32], b: &[f32], dst: &mut [f32]) {
+    let (nodes, len) = schedule(expr);
+    let mut rows = [[0.0f32; TILE]; MAX_OPS];
+    for ((x, y), out) in a.chunks(TILE).zip(b.chunks(TILE)).zip(dst.chunks_mut(TILE)) {
+        let n = out.len();
+        for (i, node) in nodes[..len].iter().enumerate() {
+            let (previous, rest) = rows.split_at_mut(i);
+            let read = |v| -> &[f32] {
+                match v {
+                    DagVal::A => x,
+                    DagVal::B => y,
+                    DagVal::Node(j) => &previous[j as usize][..n],
+                }
+            };
+            let l = read(node.lhs);
+            let r = read(node.rhs);
+            let target = if i + 1 == len {
+                &mut *out
+            } else {
+                &mut rest[0][..n]
+            };
+            let lanes = target.iter_mut().zip(l).zip(r);
+            match node.op {
+                Op::Add => {
+                    for ((v, u), w) in lanes {
+                        *v = u + w;
+                    }
+                }
+                Op::Sub => {
+                    for ((v, u), w) in lanes {
+                        *v = u - w;
+                    }
+                }
+                Op::Mul => {
+                    for ((v, u), w) in lanes {
+                        *v = u * w;
+                    }
+                }
+            }
         }
     }
 }
@@ -73,7 +177,8 @@ fn cpu(expr: Expr<'_>, a: &[f32], b: &[f32], dst: &mut [f32]) {
         Add(A, B) => map(a, b, dst, |x, y| x + y),
         Sub(A, B) => map(a, b, dst, |x, y| x - y),
         Mul(A, B) => map(a, b, dst, |x, y| x * y),
-        _ => map(a, b, dst, |x, y| expr.eval(x, y)),
+        _ if a.len() < 16 => map(a, b, dst, |x, y| expr.eval(x, y)),
+        _ => tiled(expr, a, b, dst),
     }
 }
 
@@ -123,12 +228,20 @@ pub fn dispatch_with(
         return Err(Error::Length);
     }
     let ops = expr.validate(&mut 63)?;
-    // Charge for staging two reads and a write, plus fixed pipeline creation.
-    let work = ops.saturating_mul(a.len());
-    let cost = 8_000_000usize.saturating_add(a.len().saturating_mul(3));
+    // M1 Max measurements: ~0.08 ns per tiled CPU op, ~1 ms setup
+    // and ~1.6 ns per lane on Metal. Count shared subexpressions once.
+    let prefer_device = || {
+        if ops <= 20 {
+            return false;
+        }
+        let unique = schedule(expr).1;
+        let work = unique.saturating_mul(a.len());
+        let cost = 12_000_000usize.saturating_add(a.len().saturating_mul(20));
+        work > cost
+    };
     if !a.is_empty()
         && (target == Target::Metal
-            || target == Target::Auto && config.allow_flush_to_zero && work > cost)
+            || target == Target::Auto && config.allow_flush_to_zero && prefer_device())
     {
         let result = if a
             .len()
@@ -138,11 +251,11 @@ pub fn dispatch_with(
         {
             Err(Error::Capacity)
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", not(rum_safe)))]
             {
                 metal::run(config.workgroup, expr, a, b, dst)
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(all(target_os = "macos", not(rum_safe))))]
             {
                 Err(Error::Unavailable)
             }
@@ -157,7 +270,7 @@ pub fn dispatch_with(
     Ok(Target::Cpu)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(rum_safe)))]
 #[allow(unsafe_code)]
 mod metal {
     use super::{Error, Expr};

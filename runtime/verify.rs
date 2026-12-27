@@ -117,3 +117,53 @@ fn auto_preserves_subnormals_by_default() {
     );
     assert!(dst.iter().all(|x| x.to_bits() == 32));
 }
+
+#[test]
+fn tiled_limits_and_order() {
+    let mut a = vec![0.; 257];
+    let mut b = vec![0.; 257];
+    for i in 0..257 {
+        a[i] = [0., -0., f32::MIN_POSITIVE, f32::from_bits(1), -1.25, 3.5][i % 6];
+        b[i] = [0., -0., -2., 0.125, 1.][i % 5];
+    }
+    let one = Sub(&B, &A);
+    let two = Mul(&one, &one);
+    let three = Add(&two, &two);
+    let four = Sub(&three, &three);
+    let five = Mul(&four, &four);
+    for n in [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 257] {
+        for expr in [one, two, three, four, five, Sub(&A, &one), Mul(&B, &three)] {
+            let mut dst = vec![0.; n];
+            dispatch(Target::Cpu, expr, &a[..n], &b[..n], &mut dst).unwrap();
+            for i in 0..n {
+                let mut reference = [0.];
+                dispatch(Target::Cpu, expr, &a[i..=i], &b[i..=i], &mut reference).unwrap();
+                assert_eq!(
+                    dst[i].to_bits(),
+                    reference[0].to_bits(),
+                    "{expr:?} n={n} i={i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_charges_shared_nodes_once() {
+    let one = Add(&A, &B);
+    let two = Add(&one, &one);
+    let three = Add(&two, &two);
+    let four = Add(&three, &three);
+    let five = Add(&four, &four);
+    let a = vec![1.; 1_200_000];
+    let mut dst = vec![0.; a.len()];
+    let config = compute::Config {
+        allow_flush_to_zero: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        compute::dispatch_with(config, Target::Auto, five, &a, &a, &mut dst),
+        Ok(Target::Cpu)
+    );
+    assert!(dst.iter().all(|x| *x == 32.));
+}
