@@ -5,7 +5,7 @@ use syn::{
     Attribute, Expr, Item, Signature, Token, Visibility,
 };
 
-fn edits(input: ParseStream<'_>) -> syn::Result<Vec<(usize, &'static str)>> {
+fn edits(input: ParseStream<'_>, saw_short: &mut bool) -> syn::Result<Vec<(usize, &'static str)>> {
     let mut result = Vec::new();
     input.call(Attribute::parse_inner)?;
     while !input.is_empty() {
@@ -13,6 +13,7 @@ fn edits(input: ParseStream<'_>) -> syn::Result<Vec<(usize, &'static str)>> {
         probe.call(Attribute::parse_outer)?;
         probe.parse::<Visibility>()?;
         if probe.parse::<Signature>().is_ok() && probe.peek(Token![=]) {
+            *saw_short = true;
             let eq = probe.parse::<Token![=]>()?;
             probe.parse::<Expr>()?;
             let end = probe.parse::<Token![;]>()?;
@@ -27,14 +28,18 @@ fn edits(input: ParseStream<'_>) -> syn::Result<Vec<(usize, &'static str)>> {
     Ok(result)
 }
 
-pub fn expand(src: &mut String) -> bool {
-    let Ok(changes) = edits.parse_str(src) else {
-        return false;
+pub fn expand(src: &mut String) -> syn::Result<bool> {
+    let mut saw_short = false;
+    let parse = |input: ParseStream<'_>| edits(input, &mut saw_short);
+    let changes = match parse.parse_str(src) {
+        Ok(changes) => changes,
+        Err(e) if saw_short => return Err(e),
+        Err(_) => return Ok(false),
     };
     for &(i, replacement) in &changes {
         src.replace_range(i..i + 1, replacement);
     }
-    !changes.is_empty()
+    Ok(!changes.is_empty())
 }
 
 /// Recover Rum attributes after rustfmt. Only touch parsed attributes on

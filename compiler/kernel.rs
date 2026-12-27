@@ -5,7 +5,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use serde::Serialize;
 use serde_json::Value;
-use syn::{spanned::Spanned, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type};
+use syn::{ext::IdentExt, spanned::Spanned, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type};
 
 #[derive(Serialize)]
 enum Lane {
@@ -35,10 +35,10 @@ impl Lane {
             .ok_or_else(|| diagnostic("R4003", "kernel exceeds 63 expression nodes", e.span()))?;
         match e {
             Expr::Path(p) if p.attrs.is_empty() && p.qself.is_none() => {
-                let id = p.path.get_ident().ok_or_else(invalid)?;
-                if *id == args[0] {
+                let id = p.path.get_ident().ok_or_else(invalid)?.unraw();
+                if id == args[0] {
                     Ok(Self::A)
-                } else if *id == args[1] {
+                } else if id == args[1] {
                     Ok(Self::B)
                 } else {
                     Err(invalid())
@@ -118,7 +118,7 @@ pub fn lower(f: &ItemFn) -> Result<(Value, TokenStream), Value> {
         {
             return Err(bad());
         }
-        args.push(i.ident.clone());
+        args.push(i.ident.unraw());
     }
     if args.len() != 2 || args[0] == args[1] {
         return Err(bad());

@@ -392,3 +392,54 @@ fn main(){
     p.put("@noalloc fn f()->u8 = ::std::vec![1u8;1][0]; fn main(){}");
     p.exec(RUM, &["check", "x.rum"], false);
 }
+
+#[test]
+fn kernel_raw_names_and_late_parse_errors() {
+    let u = rum_compiler::frontend("@kernel fn energy(r#x:f32,y:f32)->f32 = x+r#y;").unwrap();
+    assert_eq!(
+        u.kernels["energy"]["expression"]["Add"],
+        serde_json::json!(["A", "B"])
+    );
+    let duplicate = rum_compiler::frontend("@kernel fn f(x:f32,r#x:f32)->f32 = x+x;")
+        .err()
+        .unwrap();
+    assert_eq!(duplicate[0]["code"], "R4001");
+    let malformed = rum_compiler::frontend("fn answer()->i32 = 42;\nfn broken(){let a = ;}")
+        .err()
+        .unwrap();
+    assert_eq!(malformed[0]["line"], 2);
+}
+
+#[test]
+fn exact_resource_bounds() {
+    let p = Project::new();
+    let src = r#"
+@budget(heap: 80, iterations: 5, calls: 5)
+fn work() {
+    for _ in -2i32..=2 {
+        r#alloc();
+    }
+}
+fn alloc() {
+    let _v = ::std::vec![1.0f32; 4];
+}
+fn main() { work(); }
+"#;
+    p.put(src);
+    p.exec(RUM, &["run", "x.rum"], true);
+    let out = p.exec(RUM, &["inspect", "resources", "x.rum"], true);
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["work"]["heap"], 80);
+    assert_eq!(r["work"]["iterations"], 5);
+    assert_eq!(r["work"]["calls"], 5);
+    for (from, to) in [
+        ("80", "79"),
+        ("iterations: 5", "iterations: 4"),
+        ("calls: 5", "calls: 4"),
+    ] {
+        p.put(&src.replace(from, to));
+        let fail = p.exec(RUM, &["check", "x.rum", "--format", "json"], false);
+        let r: serde_json::Value = serde_json::from_slice(&fail.stdout).unwrap();
+        assert_eq!(r[0]["code"], "R3003");
+    }
+}

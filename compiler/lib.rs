@@ -80,7 +80,7 @@ fn attributes(src: &str) -> Result<String, Vec<Value>> {
 pub fn normalized(src: &str) -> Result<String, Vec<Value>> {
     let mut s = attributes(src)?;
     if s.contains('=') {
-        short::expand(&mut s);
+        short::expand(&mut s).map_err(|e| vec![diagnostic("R0002", &e, e.span())])?;
     }
     Ok(s)
 }
@@ -112,7 +112,7 @@ pub fn frontend(src: &str) -> Result<Unit, Vec<Value>> {
     let mut source = attributes(src)?;
     let mut ast = syn::parse_str::<syn::File>(&source)
         .or_else(|e| {
-            if source.contains('=') && short::expand(&mut source) {
+            if source.contains('=') && short::expand(&mut source)? {
                 syn::parse_str(&source)
             } else {
                 Err(e)

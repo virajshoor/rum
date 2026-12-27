@@ -167,3 +167,4 @@ fn auto_charges_shared_nodes_once() {
     );
     assert!(dst.iter().all(|x| *x == 32.));
 }
+mod differential;
