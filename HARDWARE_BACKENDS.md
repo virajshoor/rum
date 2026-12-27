@@ -60,3 +60,18 @@ Apple M1 Max, macOS 27.2.1, rustc 1.101.0. Each cell gives median [minimum, maxi
 | Tree | 1,048,576 | 63725.21 [63430.58, 65645.92] | 2875.12 [2708.54, 5129.50] | Metal 2708.62 [2488.88, 4850.00] |
 
 Tree expands to 18 operations with repeated subexpressions. The GPU compiler can eliminate common subexpressions while the recursive CPU path recomputes them. This measures the current dispatch implementations. It cannot establish a GPU advantage over optimized native arithmetic.
+
+## CPU multiversioning and cross-compilation
+
+simd::checksum selects a NEON byte sum on capable AArch64 CPUs or AVX2 on capable x86-64 CPUs. Other targets use the portable wrapping sum. Vector implementations handle unaligned full chunks and a scalar tail. This is a library specialisation for byte slices. LLVM separately decides whether to vectorise ordinary code. Explicit SSE, AVX-512 and SVE variants remain future work.
+
+Install target libraries via rustup target add. These cross-compilation checks produced object files on the Mac.
+
+```sh
+rustup target add wasm32-unknown-unknown x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
+for t in wasm aarch64 riscv64 x86_64-unknown-linux-gnu; do
+    rumc examples/simd.rum --emit obj --target "$t" -o "target/$t.o"
+done
+```
+
+The aliases map to the corresponding triples above. Cross-linking requires the destination linker, libraries and sysroot. Use --target portable for the host baseline, including on macOS ARM64.
