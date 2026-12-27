@@ -117,4 +117,5 @@ pub fn frontend(src: &str) -> Result<Unit, Vec<Value>> {
         symbols,
     })
 }
+mod check_cache;
 pub mod header;

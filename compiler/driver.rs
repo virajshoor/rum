@@ -268,7 +268,13 @@ fn run(compiler: bool) -> Result<()> {
     if action == "bench" {
         profile = "performance".into()
     }
-    let mut cmd = Command::new(if action == "doc" { "rustdoc" } else { "rustc" });
+    let pinned = env::var_os("RUM_RUSTC").map(PathBuf::from);
+    let rustc = pinned.as_deref().unwrap_or(Path::new("rustc"));
+    let mut cmd = Command::new(if action == "doc" {
+        Path::new("rustdoc")
+    } else {
+        rustc
+    });
     cmd.args([
         "--edition=2021",
         "-Foverflowing_literals",
@@ -292,7 +298,13 @@ fn run(compiler: bool) -> Result<()> {
             cmd.args(["-Copt-level=3", "-Ccodegen-units=1", "-Clto=thin"]);
         }
         "size" => {
-            cmd.args(["-Copt-level=z", "-Cstrip=symbols", "-Cpanic=abort"]);
+            cmd.args([
+                "-Copt-level=z",
+                "-Ccodegen-units=1",
+                "-Clto=fat",
+                "-Cstrip=symbols",
+                "-Cpanic=abort",
+            ]);
         }
         "deterministic" => {
             cmd.args(["-Copt-level=2", "-Ccodegen-units=1"])
@@ -314,12 +326,31 @@ fn run(compiler: bool) -> Result<()> {
             });
         }
     }
+    let cacheable = action == "check"
+        && !project
+        && target == "portable"
+        && profile == "dev"
+        && kind == "bin"
+        && out.is_none()
+        && flags.is_empty()
+        && pinned.is_some();
     cmd.args(flags);
     let key = format!(
         "{:x}",
         Sha256::digest(format!("{code}{cmd:?}{emit}{action}"))
     );
     let cache = dir.join(&key);
+    let receipt = if cacheable {
+        super::check_cache::receipt(&cache, rustc, &code, &path)
+    } else {
+        None
+    };
+    if let Some((file, digest)) = &receipt {
+        if fs::read_to_string(file).as_ref().ok() == Some(digest) {
+            display(&[], machine);
+            return Ok(());
+        }
+    }
     fs::create_dir_all(&cache).map_err(err)?;
     fs::write(dir.join(".rum-build"), "").map_err(err)?;
     let input = cache.join("unit.rs");
@@ -378,6 +409,11 @@ fn run(compiler: bool) -> Result<()> {
             }
         } else {
             eprintln!("{line}")
+        }
+    }
+    if result.status.success() && result.stderr.is_empty() {
+        if let Some((file, digest)) = receipt {
+            fs::write(file, digest).map_err(err)?
         }
     }
     if action == "fix" && result.status.success() {

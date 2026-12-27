@@ -242,3 +242,42 @@ fn token_stress() {
         let _ = rum_compiler::frontend(&src);
     }
 }
+
+#[test]
+fn pinned_checks_invalidate_on_source_and_external_changes() {
+    let p = Project::new();
+    let resolved = Command::new("rustup")
+        .args(["which", "rustc"])
+        .output()
+        .unwrap();
+    assert!(resolved.status.success());
+    let compiler = String::from_utf8(resolved.stdout).unwrap();
+    let check = || {
+        Command::new(RUM)
+            .current_dir(&p.0)
+            .env("RUM_RUSTC", compiler.trim())
+            .args(["check", "x.rum", "--format", "json"])
+            .output()
+            .unwrap()
+    };
+    p.put("fn main(){println!(\"ok\");}");
+    assert!(check().status.success());
+    let receipt = fs::read_dir(p.0.join(".rum/build"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("checked.sha256"))
+        .find(|f| f.exists())
+        .unwrap();
+    assert_eq!(fs::read_to_string(&receipt).unwrap().len(), 64);
+    assert_eq!(check().stdout, b"[]\n");
+    p.put("fn main(){let x: i32=false;}");
+    assert!(!check().status.success());
+    p.put("@budget(heap:0) fn main(){let _=::std::vec![0u8;1];}");
+    assert!(!check().status.success());
+    let aux = p.0.join("other");
+    fs::write(&aux, "ok").unwrap();
+    p.put(&format!("fn main(){{let _=include_str!({aux:?});}}"));
+    assert!(check().status.success());
+    fs::remove_file(aux).unwrap();
+    assert!(!check().status.success());
+}
