@@ -1,3 +1,5 @@
+use quote::ToTokens;
+use rum_compiler::SourceMap;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -70,8 +72,14 @@ impl Drop for ScratchFile {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct DocumentState {
+    text: String,
+    version: Option<i64>,
+}
+
 pub struct LspServer {
-    documents: HashMap<String, String>,
+    documents: HashMap<String, DocumentState>,
     rum_bin: PathBuf,
     shutdown_requested: bool,
     should_exit: bool,
@@ -125,7 +133,9 @@ impl LspServer {
                             "openClose": true,
                             "change": 2
                         },
-                        "documentSymbolProvider": true
+                        "documentSymbolProvider": true,
+                        "hoverProvider": true,
+                        "definitionProvider": true
                     },
                     "serverInfo": {
                         "name": "rum-lsp",
@@ -137,7 +147,7 @@ impl LspServer {
                     None => Vec::new(),
                 }
             }
-            "initialized" => Vec::new(),
+            "initialized" | "$/cancelRequest" => Vec::new(),
             "shutdown" => {
                 self.shutdown_requested = true;
                 match id {
@@ -157,14 +167,22 @@ impl LspServer {
                     td.get("text").and_then(Value::as_str),
                 ) {
                     let uri = uri.to_string();
-                    self.documents.insert(uri.clone(), text.to_string());
+                    let version = td.get("version").and_then(Value::as_i64);
+                    self.documents.insert(
+                        uri.clone(),
+                        DocumentState {
+                            text: text.to_string(),
+                            version,
+                        },
+                    );
                     let diags = self.check_document(text);
-                    return vec![publish_diagnostics_notification(&uri, diags)];
+                    return vec![publish_diagnostics_notification(&uri, version, diags)];
                 }
                 Vec::new()
             }
             "textDocument/didChange" => {
-                let uri = match params["textDocument"].get("uri").and_then(Value::as_str) {
+                let td = &params["textDocument"];
+                let uri = match td.get("uri").and_then(Value::as_str) {
                     Some(u) => u.to_string(),
                     None => return Vec::new(),
                 };
@@ -172,16 +190,26 @@ impl LspServer {
                     Some(c) => c,
                     None => return Vec::new(),
                 };
+                let incoming_version = td.get("version").and_then(Value::as_i64);
                 let doc = self.documents.entry(uri.clone()).or_default();
-                apply_content_changes(doc, changes);
-                let text = doc.clone();
+                if let (Some(cur), Some(inc)) = (doc.version, incoming_version) {
+                    if inc < cur {
+                        return Vec::new();
+                    }
+                }
+                if incoming_version.is_some() {
+                    doc.version = incoming_version;
+                }
+                apply_content_changes(&mut doc.text, changes);
+                let text = doc.text.clone();
+                let version = doc.version;
                 let diags = self.check_document(&text);
-                vec![publish_diagnostics_notification(&uri, diags)]
+                vec![publish_diagnostics_notification(&uri, version, diags)]
             }
             "textDocument/didClose" => {
                 if let Some(uri) = params["textDocument"].get("uri").and_then(Value::as_str) {
                     self.documents.remove(uri);
-                    return vec![publish_diagnostics_notification(uri, Vec::new())];
+                    return vec![publish_diagnostics_notification(uri, None, Vec::new())];
                 }
                 Vec::new()
             }
@@ -194,9 +222,43 @@ impl LspServer {
                     .get("uri")
                     .and_then(Value::as_str)
                     .and_then(|uri| self.documents.get(uri))
-                    .map(|src| extract_document_symbols(src))
+                    .map(|doc| extract_document_symbols(&doc.text))
                     .unwrap_or_default();
                 vec![json_rpc_result(req_id, Value::Array(symbols))]
+            }
+            "textDocument/hover" => {
+                let req_id = match id {
+                    Some(r) => r,
+                    None => return Vec::new(),
+                };
+                let result = params["textDocument"]
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(|uri| self.documents.get(uri))
+                    .and_then(|doc| {
+                        let line = params["position"]["line"].as_u64()? as usize;
+                        let character = params["position"]["character"].as_u64()? as usize;
+                        hover_at(&doc.text, line, character)
+                    })
+                    .unwrap_or(Value::Null);
+                vec![json_rpc_result(req_id, result)]
+            }
+            "textDocument/definition" => {
+                let req_id = match id {
+                    Some(r) => r,
+                    None => return Vec::new(),
+                };
+                let result = params["textDocument"]
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(|uri| {
+                        let doc = self.documents.get(uri)?;
+                        let line = params["position"]["line"].as_u64()? as usize;
+                        let character = params["position"]["character"].as_u64()? as usize;
+                        definition_at(uri, &doc.text, line, character)
+                    })
+                    .unwrap_or(Value::Null);
+                vec![json_rpc_result(req_id, result)]
             }
             _ => {
                 if let Some(req_id) = id {
@@ -232,7 +294,7 @@ impl LspServer {
             Err(_) => return Vec::new(),
         };
 
-        parse_rum_diagnostics(&output.stdout)
+        parse_rum_diagnostics_for_source(&output.stdout, content)
     }
 }
 
@@ -274,14 +336,22 @@ fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn publish_diagnostics_notification(uri: &str, diagnostics: Vec<Value>) -> Value {
+fn publish_diagnostics_notification(
+    uri: &str,
+    version: Option<i64>,
+    diagnostics: Vec<Value>,
+) -> Value {
+    let mut params = json!({
+        "uri": uri,
+        "diagnostics": diagnostics
+    });
+    if let Some(v) = version {
+        params["version"] = json!(v);
+    }
     json!({
         "jsonrpc": "2.0",
         "method": "textDocument/publishDiagnostics",
-        "params": {
-            "uri": uri,
-            "diagnostics": diagnostics
-        }
+        "params": params
     })
 }
 
@@ -403,7 +473,25 @@ pub fn apply_content_changes(text: &mut String, changes: &[Value]) {
     }
 }
 
+pub fn char_col_to_utf16(text: &str, target_line_0based: usize, char_col_0based: usize) -> usize {
+    if text.is_empty() {
+        return char_col_0based;
+    }
+    let Some(line) = text.split('\n').nth(target_line_0based) else {
+        return char_col_0based;
+    };
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.chars()
+        .take(char_col_0based)
+        .map(char::len_utf16)
+        .sum()
+}
+
 pub fn parse_rum_diagnostics(stdout: &[u8]) -> Vec<Value> {
+    parse_rum_diagnostics_for_source(stdout, "")
+}
+
+pub fn parse_rum_diagnostics_for_source(stdout: &[u8], source: &str) -> Vec<Value> {
     let trimmed = match std::str::from_utf8(stdout) {
         Ok(s) => s.trim(),
         Err(_) => return Vec::new(),
@@ -428,19 +516,37 @@ pub fn parse_rum_diagnostics(stdout: &[u8]) -> Vec<Value> {
                 .get("line")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
-                .saturating_sub(1);
-            let col = item
+                .saturating_sub(1) as usize;
+            let col_chars = item
                 .get("column")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
-                .saturating_sub(1);
+                .saturating_sub(1) as usize;
+            let start_char = char_col_to_utf16(source, line, col_chars);
+
+            let (end_line, end_char) = match (
+                item.get("end_line").and_then(Value::as_u64),
+                item.get("end_column").and_then(Value::as_u64),
+            ) {
+                (Some(el), Some(ec)) => {
+                    let el0 = el.saturating_sub(1) as usize;
+                    let ec0 = ec.saturating_sub(1) as usize;
+                    let end_u16 = char_col_to_utf16(source, el0, ec0);
+                    if el0 > line || (el0 == line && end_u16 > start_char) {
+                        (el0, end_u16)
+                    } else {
+                        (line, start_char + 1)
+                    }
+                }
+                _ => (line, start_char + 1),
+            };
 
             Some(json!({
                 "range": {
-                    "start": { "line": line, "character": col },
-                    "end": { "line": line, "character": col + 1 }
+                    "start": { "line": line, "character": start_char },
+                    "end": { "line": end_line, "character": end_char }
                 },
-                "severity": if item["level"]=="warning" {2} else {SEVERITY_ERROR},
+                "severity": if item["level"] == "warning" { 2 } else { SEVERITY_ERROR },
                 "code": code,
                 "source": "rum",
                 "message": message
@@ -449,18 +555,24 @@ pub fn parse_rum_diagnostics(stdout: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-fn span_to_lsp_range<S: Spanned>(node: &S) -> Value {
+fn span_to_lsp_range<S: Spanned>(node: &S, source: &str, map: &SourceMap) -> Value {
     let span = node.span();
     let start = span.start();
     let end = span.end();
+    let (sl1, sc1) = map.map_line_col(start.line, start.column + 1, false);
+    let (el1, ec1) = map.map_line_col(end.line, end.column + 1, true);
+    let sl0 = sl1.saturating_sub(1);
+    let el0 = el1.saturating_sub(1);
+    let sc_u16 = char_col_to_utf16(source, sl0, sc1.saturating_sub(1));
+    let ec_u16 = char_col_to_utf16(source, el0, ec1.saturating_sub(1));
     json!({
         "start": {
-            "line": start.line.saturating_sub(1),
-            "character": start.column
+            "line": sl0,
+            "character": sc_u16
         },
         "end": {
-            "line": end.line.saturating_sub(1),
-            "character": end.column
+            "line": el0,
+            "character": ec_u16
         }
     })
 }
@@ -507,13 +619,13 @@ fn path_name(path: &syn::Path) -> String {
         .join("::")
 }
 
-fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
+fn collect_item_symbol(item: &syn::Item, source: &str, map: &SourceMap) -> Option<Value> {
     match item {
         syn::Item::Fn(f) => Some(make_symbol(
             f.sig.ident.to_string(),
             SYMBOL_KIND_FUNCTION,
-            span_to_lsp_range(f),
-            span_to_lsp_range(&f.sig.ident),
+            span_to_lsp_range(f, source, map),
+            span_to_lsp_range(&f.sig.ident, source, map),
             Vec::new(),
         )),
         syn::Item::Struct(s) => {
@@ -526,8 +638,8 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
                         Some(make_symbol(
                             ident.to_string(),
                             SYMBOL_KIND_FIELD,
-                            span_to_lsp_range(field),
-                            span_to_lsp_range(ident),
+                            span_to_lsp_range(field, source, map),
+                            span_to_lsp_range(ident, source, map),
                             Vec::new(),
                         ))
                     })
@@ -537,8 +649,8 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
             Some(make_symbol(
                 s.ident.to_string(),
                 SYMBOL_KIND_STRUCT,
-                span_to_lsp_range(s),
-                span_to_lsp_range(&s.ident),
+                span_to_lsp_range(s, source, map),
+                span_to_lsp_range(&s.ident, source, map),
                 children,
             ))
         }
@@ -550,8 +662,8 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
                     make_symbol(
                         v.ident.to_string(),
                         SYMBOL_KIND_ENUM_MEMBER,
-                        span_to_lsp_range(v),
-                        span_to_lsp_range(&v.ident),
+                        span_to_lsp_range(v, source, map),
+                        span_to_lsp_range(&v.ident, source, map),
                         Vec::new(),
                     )
                 })
@@ -559,8 +671,8 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
             Some(make_symbol(
                 e.ident.to_string(),
                 SYMBOL_KIND_ENUM,
-                span_to_lsp_range(e),
-                span_to_lsp_range(&e.ident),
+                span_to_lsp_range(e, source, map),
+                span_to_lsp_range(&e.ident, source, map),
                 children,
             ))
         }
@@ -572,22 +684,22 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
                     syn::TraitItem::Fn(m) => Some(make_symbol(
                         m.sig.ident.to_string(),
                         SYMBOL_KIND_METHOD,
-                        span_to_lsp_range(m),
-                        span_to_lsp_range(&m.sig.ident),
+                        span_to_lsp_range(m, source, map),
+                        span_to_lsp_range(&m.sig.ident, source, map),
                         Vec::new(),
                     )),
                     syn::TraitItem::Const(c) => Some(make_symbol(
                         c.ident.to_string(),
                         SYMBOL_KIND_CONSTANT,
-                        span_to_lsp_range(c),
-                        span_to_lsp_range(&c.ident),
+                        span_to_lsp_range(c, source, map),
+                        span_to_lsp_range(&c.ident, source, map),
                         Vec::new(),
                     )),
                     syn::TraitItem::Type(ty) => Some(make_symbol(
                         ty.ident.to_string(),
                         SYMBOL_KIND_TYPE_PARAMETER,
-                        span_to_lsp_range(ty),
-                        span_to_lsp_range(&ty.ident),
+                        span_to_lsp_range(ty, source, map),
+                        span_to_lsp_range(&ty.ident, source, map),
                         Vec::new(),
                     )),
                     _ => None,
@@ -596,8 +708,8 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
             Some(make_symbol(
                 t.ident.to_string(),
                 SYMBOL_KIND_INTERFACE,
-                span_to_lsp_range(t),
-                span_to_lsp_range(&t.ident),
+                span_to_lsp_range(t, source, map),
+                span_to_lsp_range(&t.ident, source, map),
                 children,
             ))
         }
@@ -614,22 +726,22 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
                     syn::ImplItem::Fn(m) => Some(make_symbol(
                         m.sig.ident.to_string(),
                         SYMBOL_KIND_METHOD,
-                        span_to_lsp_range(m),
-                        span_to_lsp_range(&m.sig.ident),
+                        span_to_lsp_range(m, source, map),
+                        span_to_lsp_range(&m.sig.ident, source, map),
                         Vec::new(),
                     )),
                     syn::ImplItem::Const(c) => Some(make_symbol(
                         c.ident.to_string(),
                         SYMBOL_KIND_CONSTANT,
-                        span_to_lsp_range(c),
-                        span_to_lsp_range(&c.ident),
+                        span_to_lsp_range(c, source, map),
+                        span_to_lsp_range(&c.ident, source, map),
                         Vec::new(),
                     )),
                     syn::ImplItem::Type(ty) => Some(make_symbol(
                         ty.ident.to_string(),
                         SYMBOL_KIND_TYPE_PARAMETER,
-                        span_to_lsp_range(ty),
-                        span_to_lsp_range(&ty.ident),
+                        span_to_lsp_range(ty, source, map),
+                        span_to_lsp_range(&ty.ident, source, map),
                         Vec::new(),
                     )),
                     _ => None,
@@ -638,8 +750,8 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
             Some(make_symbol(
                 name,
                 SYMBOL_KIND_CLASS,
-                span_to_lsp_range(imp),
-                span_to_lsp_range(&imp.self_ty),
+                span_to_lsp_range(imp, source, map),
+                span_to_lsp_range(&imp.self_ty, source, map),
                 children,
             ))
         }
@@ -647,43 +759,48 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
             let children = m
                 .content
                 .as_ref()
-                .map(|(_, items)| items.iter().filter_map(collect_item_symbol).collect())
+                .map(|(_, items)| {
+                    items
+                        .iter()
+                        .filter_map(|it| collect_item_symbol(it, source, map))
+                        .collect()
+                })
                 .unwrap_or_default();
             Some(make_symbol(
                 m.ident.to_string(),
                 SYMBOL_KIND_MODULE,
-                span_to_lsp_range(m),
-                span_to_lsp_range(&m.ident),
+                span_to_lsp_range(m, source, map),
+                span_to_lsp_range(&m.ident, source, map),
                 children,
             ))
         }
         syn::Item::Const(c) => Some(make_symbol(
             c.ident.to_string(),
             SYMBOL_KIND_CONSTANT,
-            span_to_lsp_range(c),
-            span_to_lsp_range(&c.ident),
+            span_to_lsp_range(c, source, map),
+            span_to_lsp_range(&c.ident, source, map),
             Vec::new(),
         )),
         syn::Item::Static(s) => Some(make_symbol(
             s.ident.to_string(),
             SYMBOL_KIND_VARIABLE,
-            span_to_lsp_range(s),
-            span_to_lsp_range(&s.ident),
+            span_to_lsp_range(s, source, map),
+            span_to_lsp_range(&s.ident, source, map),
             Vec::new(),
         )),
         syn::Item::Type(t) => Some(make_symbol(
             t.ident.to_string(),
             SYMBOL_KIND_TYPE_PARAMETER,
-            span_to_lsp_range(t),
-            span_to_lsp_range(&t.ident),
+            span_to_lsp_range(t, source, map),
+            span_to_lsp_range(&t.ident, source, map),
             Vec::new(),
         )),
         syn::Item::Macro(m) => m.ident.as_ref().map(|ident| {
             make_symbol(
                 ident.to_string(),
                 SYMBOL_KIND_FUNCTION,
-                span_to_lsp_range(m),
-                span_to_lsp_range(ident),
+                span_to_lsp_range(m, source, map),
+                span_to_lsp_range(ident, source, map),
                 Vec::new(),
             )
         }),
@@ -692,15 +809,260 @@ fn collect_item_symbol(item: &syn::Item) -> Option<Value> {
 }
 
 pub fn extract_document_symbols(source: &str) -> Vec<Value> {
-    let normalized = rum_compiler::normalized(source).unwrap_or_default();
+    let Ok((normalized, map)) = rum_compiler::normalized_with_map(source) else {
+        return Vec::new();
+    };
     let file = match syn::parse_file(&normalized) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
-    file.items.iter().filter_map(collect_item_symbol).collect()
+    file.items
+        .iter()
+        .filter_map(|it| collect_item_symbol(it, source, &map))
+        .collect()
+}
+
+struct ItemDecl {
+    qualified: String,
+    short: String,
+    declaration: String,
+    range: Value,
+    is_fn: bool,
+}
+
+fn collect_decls(
+    items: &[syn::Item],
+    prefix: &str,
+    source: &str,
+    map: &SourceMap,
+    out: &mut Vec<ItemDecl>,
+) {
+    let qual = |name: &str| {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    };
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => {
+                let short = f.sig.ident.to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short,
+                    declaration: f.sig.to_token_stream().to_string(),
+                    range: span_to_lsp_range(&f.sig.ident, source, map),
+                    is_fn: true,
+                });
+            }
+            syn::Item::Struct(s) => {
+                let short = s.ident.to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short: short.clone(),
+                    declaration: format!("struct {short}"),
+                    range: span_to_lsp_range(&s.ident, source, map),
+                    is_fn: false,
+                });
+            }
+            syn::Item::Enum(e) => {
+                let short = e.ident.to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short: short.clone(),
+                    declaration: format!("enum {short}"),
+                    range: span_to_lsp_range(&e.ident, source, map),
+                    is_fn: false,
+                });
+            }
+            syn::Item::Trait(t) => {
+                let short = t.ident.to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short: short.clone(),
+                    declaration: format!("trait {short}"),
+                    range: span_to_lsp_range(&t.ident, source, map),
+                    is_fn: false,
+                });
+            }
+            syn::Item::Const(c) => {
+                let short = c.ident.to_string();
+                let ty = c.ty.to_token_stream().to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short: short.clone(),
+                    declaration: format!("const {short}: {ty}"),
+                    range: span_to_lsp_range(&c.ident, source, map),
+                    is_fn: false,
+                });
+            }
+            syn::Item::Static(s) => {
+                let short = s.ident.to_string();
+                let ty = s.ty.to_token_stream().to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short: short.clone(),
+                    declaration: format!("static {short}: {ty}"),
+                    range: span_to_lsp_range(&s.ident, source, map),
+                    is_fn: false,
+                });
+            }
+            syn::Item::Type(t) => {
+                let short = t.ident.to_string();
+                let ty = t.ty.to_token_stream().to_string();
+                out.push(ItemDecl {
+                    qualified: qual(&short),
+                    short: short.clone(),
+                    declaration: format!("type {short} = {ty}"),
+                    range: span_to_lsp_range(&t.ident, source, map),
+                    is_fn: false,
+                });
+            }
+            syn::Item::Mod(m) => {
+                let short = m.ident.to_string();
+                let next_prefix = qual(&short);
+                out.push(ItemDecl {
+                    qualified: next_prefix.clone(),
+                    short: short.clone(),
+                    declaration: format!("mod {short}"),
+                    range: span_to_lsp_range(&m.ident, source, map),
+                    is_fn: false,
+                });
+                if let Some((_, sub_items)) = &m.content {
+                    collect_decls(sub_items, &next_prefix, source, map, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn identifier_query_at(source: &str, line: usize, utf16_col: usize) -> Option<(String, String)> {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut pos = position_to_byte_offset(source, line, utf16_col).min(bytes.len());
+    if pos == bytes.len() || !is_ident_byte(bytes[pos]) {
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = pos;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    let ident = source.get(start..end)?.to_string();
+    // Walk backwards across `::` segments for qualified paths such as `inner::helper`
+    let mut path_start = start;
+    while path_start >= 2 && &bytes[path_start - 2..path_start] == b"::" {
+        let seg_end = path_start - 2;
+        if seg_end == 0 || !is_ident_byte(bytes[seg_end - 1]) {
+            break;
+        }
+        let mut seg_start = seg_end;
+        while seg_start > 0 && is_ident_byte(bytes[seg_start - 1]) {
+            seg_start -= 1;
+        }
+        path_start = seg_start;
+    }
+    let full = source.get(path_start..end)?.to_string();
+    Some((full, ident))
+}
+
+fn resolve_decl<'a>(decls: &'a [ItemDecl], full: &str, ident: &str) -> Option<&'a ItemDecl> {
+    decls
+        .iter()
+        .find(|d| d.qualified == full)
+        .or_else(|| decls.iter().find(|d| d.short == ident))
+}
+
+pub fn hover_at(source: &str, line: usize, utf16_col: usize) -> Option<Value> {
+    let (full, ident) = identifier_query_at(source, line, utf16_col)?;
+    let (normalized, map) = rum_compiler::normalized_with_map(source).ok()?;
+    let file = syn::parse_file(&normalized).ok()?;
+    let mut decls = Vec::new();
+    collect_decls(&file.items, "", source, &map, &mut decls);
+    let decl = resolve_decl(&decls, &full, &ident)?;
+
+    let mut sections = vec![format!("```rum\n{}\n```", decl.declaration)];
+    if decl.is_fn {
+        if let Ok(unit) = rum_compiler::frontend(source) {
+            let res = unit
+                .resources
+                .get(&decl.qualified)
+                .or_else(|| unit.resources.get(&decl.short));
+            if let Some(r) = res {
+                if !r["contract"].is_null() {
+                    sections.push(format!("Verified contract: `{}`", r["contract"]));
+                }
+                let mut bounds = Vec::new();
+                for key in ["heap", "iterations", "calls", "io", "blocking", "device"] {
+                    if let Some(v) = r.get(key) {
+                        if !v.is_null() {
+                            bounds.push(format!("{key}={v}"));
+                        }
+                    }
+                }
+                if !bounds.is_empty() {
+                    sections.push(format!("Static resource summary: {}", bounds.join(", ")));
+                }
+            }
+            if let Some(k) = unit.kernels.get(&decl.short) {
+                if let Some(nodes) = k.get("nodes") {
+                    sections.push(format!("Compiled `@kernel` ({nodes} IR nodes)"));
+                }
+            }
+        }
+    }
+    sections.push("_Syntactic declaration & contract inspection_".to_string());
+    Some(json!({
+        "contents": {
+            "kind": "markdown",
+            "value": sections.join("\n\n")
+        }
+    }))
+}
+
+pub fn definition_at(uri: &str, source: &str, line: usize, utf16_col: usize) -> Option<Value> {
+    let (full, ident) = identifier_query_at(source, line, utf16_col)?;
+    let (normalized, map) = rum_compiler::normalized_with_map(source).ok()?;
+    let file = syn::parse_file(&normalized).ok()?;
+    let mut decls = Vec::new();
+    collect_decls(&file.items, "", source, &map, &mut decls);
+    let decl = resolve_decl(&decls, &full, &ident)?;
+    Some(json!({
+        "uri": uri,
+        "range": decl.range
+    }))
 }
 
 fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("rum-lsp {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "rum-lsp {} • Rum Language Server (stdio JSON-RPC)",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
+        }
+        _ => {}
+    }
     let mut server = LspServer::new();
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1067,5 +1429,139 @@ exit 2
         let _ = fs::remove_file(&user_file);
         let _ = fs::remove_file(&last_checked_log);
         let _ = fs::remove_file(&mock_rum);
+    }
+
+    #[test]
+    fn test_utf16_diagnostics_and_end_span() {
+        // Line 0: `let s = "🦀"; let x: i32 = false;`
+        // Char index of `false`: 13 chars before `false`, but `🦀` is 2 UTF-16 code units, so UTF-16 col = 14!
+        let src = "let s = \"🦀\"; let x = bad;\r\nfn ok() {}\r\n";
+        let char_col_1based = src
+            .find("bad")
+            .map(|b| src[..b].chars().count() + 1)
+            .unwrap();
+        let end_col_1based = char_col_1based + 3;
+        let raw = serde_json::to_vec(&json!([{
+            "code": "E0425",
+            "message": "cannot find value `bad`",
+            "line": 1,
+            "column": char_col_1based,
+            "end_line": 1,
+            "end_column": end_col_1based
+        }]))
+        .unwrap();
+        let diags = parse_rum_diagnostics_for_source(&raw, src);
+        assert_eq!(diags.len(), 1);
+        let expected_start_u16: usize = src[..src.find("bad").unwrap()]
+            .chars()
+            .map(char::len_utf16)
+            .sum();
+        assert_eq!(diags[0]["range"]["start"]["line"], 0);
+        assert_eq!(diags[0]["range"]["start"]["character"], expected_start_u16);
+        assert_eq!(diags[0]["range"]["end"]["line"], 0);
+        assert_eq!(
+            diags[0]["range"]["end"]["character"],
+            expected_start_u16 + 3
+        );
+    }
+
+    #[test]
+    fn test_hover_definition_and_same_line_noalloc_utf16() {
+        let src = "// 🥃\n@noalloc fn helper(x: i32) -> i32 { x + 1 }\nmod inner {\n    pub fn step(v: i32) -> i32 { v * 2 }\n}\nfn main() {\n    let a = helper(3);\n    let b = inner::step(a);\n    let _ = b;\n}\n";
+        let uri = "file:///tmp/demo.rum";
+
+        // Symbols should map `helper` back to its true original column (after `@noalloc fn `)
+        let syms = extract_document_symbols(src);
+        let helper_sym = syms.iter().find(|s| s["name"] == "helper").unwrap();
+        let line1 = src.lines().nth(1).unwrap();
+        let expected_col = line1.find("helper").unwrap();
+        assert_eq!(helper_sym["selectionRange"]["start"]["line"], 1);
+        assert_eq!(
+            helper_sym["selectionRange"]["start"]["character"],
+            expected_col
+        );
+
+        // Hover on `helper` call on line 6
+        let call_col = src.lines().nth(6).unwrap().find("helper").unwrap();
+        let hover = hover_at(src, 6, call_col + 2).expect("expected hover");
+        let md = hover["contents"]["value"].as_str().unwrap();
+        assert!(md.contains("fn helper"), "{md}");
+        assert!(md.contains("Verified contract"), "{md}");
+        assert!(
+            md.contains("Syntactic declaration & contract inspection"),
+            "{md}"
+        );
+
+        // Go-to-definition on `helper` call -> line 1
+        let def = definition_at(uri, src, 6, call_col + 1).expect("expected def");
+        assert_eq!(def["uri"], uri);
+        assert_eq!(def["range"]["start"]["line"], 1);
+        assert_eq!(def["range"]["start"]["character"], expected_col);
+
+        // Go-to-definition on qualified `inner::step` -> line 3
+        let step_call_col = src.lines().nth(7).unwrap().find("step").unwrap();
+        let def_step =
+            definition_at(uri, src, 7, step_call_col + 1).expect("expected inner::step def");
+        let expected_step_col = src.lines().nth(3).unwrap().find("step").unwrap();
+        assert_eq!(def_step["range"]["start"]["line"], 3);
+        assert_eq!(def_step["range"]["start"]["character"], expected_step_col);
+    }
+
+    #[test]
+    fn test_stale_version_ignored_and_cancel_request_handled() {
+        let mut server = LspServer::with_rum_bin(PathBuf::from("/nonexistent-rum"));
+        let uri = "file:///tmp/ver.rum";
+
+        let init = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }));
+        assert_eq!(init[0]["result"]["capabilities"]["hoverProvider"], true);
+        assert_eq!(
+            init[0]["result"]["capabilities"]["definitionProvider"],
+            true
+        );
+
+        let open = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "version": 5,
+                    "text": "fn newer() {}\n"
+                }
+            }
+        }));
+        assert_eq!(open[0]["params"]["version"], 5);
+
+        // Stale version 3 must be ignored without clobbering document text
+        let stale = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 3 },
+                "contentChanges": [{ "text": "fn stale() {}\n" }]
+            }
+        }));
+        assert!(stale.is_empty());
+
+        let syms = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentSymbol",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        assert_eq!(syms[0]["result"][0]["name"], "newer");
+
+        // $/cancelRequest produces no error response
+        let cancel = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 99 }
+        }));
+        assert!(cancel.is_empty());
     }
 }

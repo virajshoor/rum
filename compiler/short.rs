@@ -43,30 +43,52 @@ pub fn expand(src: &mut String) -> syn::Result<bool> {
 }
 
 /// Recover Rum attributes after rustfmt. Only touch parsed attributes on
-/// top-level functions. A comment in an attribute keeps its canonical form.
+/// functions (top-level or inside inline modules). A comment in an attribute
+/// keeps its canonical form.
 pub fn surface(mut text: String) -> syn::Result<String> {
     use syn::spanned::Spanned;
-    let file = syn::parse_str::<syn::File>(&text)?;
-    for item in file.items.into_iter().rev() {
-        let Item::Fn(f) = item else { continue };
-        for attr in f.attrs.into_iter().rev() {
-            let range = attr.span().byte_range();
-            let raw = &text[range.clone()];
-            if raw.contains("//") || raw.contains("/*") {
-                continue;
-            }
-            if raw == "#[kernel]" {
-                text.replace_range(range, "@kernel");
-            } else if raw == "#[budget(heap = 0)]" {
-                text.replace_range(range, "@noalloc");
-            } else if attr.path().is_ident("budget")
-                && raw.starts_with("#[budget(")
-                && raw.ends_with(")]")
-            {
-                let inner = raw[2..raw.len() - 1].replace(" = ", ": ");
-                text.replace_range(range, &format!("@{inner}"));
+    fn collect_attrs(
+        items: &[Item],
+        text: &str,
+        edits: &mut Vec<(std::ops::Range<usize>, String)>,
+    ) {
+        for item in items {
+            match item {
+                Item::Fn(f) => {
+                    for attr in &f.attrs {
+                        let range = attr.span().byte_range();
+                        let raw = &text[range.clone()];
+                        if raw.contains("//") || raw.contains("/*") {
+                            continue;
+                        }
+                        if raw == "#[kernel]" {
+                            edits.push((range, "@kernel".to_owned()));
+                        } else if raw == "#[budget(heap = 0)]" {
+                            edits.push((range, "@noalloc".to_owned()));
+                        } else if attr.path().is_ident("budget")
+                            && raw.starts_with("#[budget(")
+                            && raw.ends_with(")]")
+                        {
+                            let inner = raw[2..raw.len() - 1].replace(" = ", ": ");
+                            edits.push((range, format!("@{inner}")));
+                        }
+                    }
+                }
+                Item::Mod(m) => {
+                    if let Some((_, sub_items)) = &m.content {
+                        collect_attrs(sub_items, text, edits);
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    let file = syn::parse_str::<syn::File>(&text)?;
+    let mut edits = Vec::new();
+    collect_attrs(&file.items, &text, &mut edits);
+    edits.sort_by_key(|(r, _)| r.start);
+    for (range, replacement) in edits.into_iter().rev() {
+        text.replace_range(range, &replacement);
     }
     Ok(text)
 }

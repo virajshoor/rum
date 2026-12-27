@@ -7,6 +7,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub type Dependencies = Vec<(String, PathBuf)>;
 pub type Graph = BTreeMap<PathBuf, Dependencies>;
@@ -59,17 +62,30 @@ fn canonical(path: &Path) -> Result<PathBuf> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let Err(e) = file
-        .write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, path))
-    {
-        let _ = fs::remove_file(tmp);
-        return Err(format!("{}: {e}", path.display()));
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{pid}-{seq}"));
+        match fs::File::create_new(&tmp) {
+            Ok(mut file) => {
+                if let Err(e) = file
+                    .write_all(bytes)
+                    .and_then(|_| file.sync_all())
+                    .and_then(|_| fs::rename(&tmp, path))
+                {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("{}: {e}", path.display()));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
     }
-    Ok(())
+    Err(format!(
+        "{}: failed to allocate temporary file",
+        path.display()
+    ))
 }
 fn digest(a: &str, b: &str) -> String {
     let mut hash = Sha256::new();

@@ -2,6 +2,7 @@ use crate::{barrel, frontend};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -15,15 +16,22 @@ rum analyse --resources|--contracts|--memory
 rumc FILE.rum [--emit ast|hir|header|mir|llvm-ir|asm|obj|metadata|link] [-o PATH]
   --profile dev|performance|size|deterministic   --target native|portable|TRIPLE
   --safe (forbid unsafe code)   --format json   --crate-type bin|lib|staticlib|cdylib   -L PATH   -l LIB";
+fn valid_project_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '-')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
 fn scaffold(root: &Path) -> Result<()> {
     let name = root
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("invalid project name")?;
-    if !name
-        .chars()
-        .all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '-')
-    {
+    if !valid_project_name(name) {
         return Err("invalid project name".into());
     }
     let main = root.join("src/main.rum");
@@ -42,14 +50,21 @@ fn scaffold(root: &Path) -> Result<()> {
 fn err(e: impl ToString) -> String {
     e.to_string()
 }
-fn modules(root: &Path, g: &barrel::Graph) -> Result<String> {
+enum ModuleError {
+    Message(String),
+    Frontend(PathBuf, String, Vec<Value>),
+}
+fn modules(root: &Path, g: &barrel::Graph) -> std::result::Result<String, ModuleError> {
     let mut s = String::new();
-    for (name, path) in g.get(root).ok_or("missing dependency graph")? {
+    for (name, path) in g
+        .get(root)
+        .ok_or_else(|| ModuleError::Message("missing dependency graph".into()))?
+    {
         if syn::parse_str::<syn::Ident>(name).is_err() {
-            return Err(format!("invalid module name {name}"));
+            return Err(ModuleError::Message(format!("invalid module name {name}")));
         }
-        let src = fs::read_to_string(path).map_err(err)?;
-        let u = frontend(&src).map_err(|e| format!("{}: {e:?}", path.display()))?;
+        let src = fs::read_to_string(path).map_err(|e| ModuleError::Message(err(e)))?;
+        let u = frontend(&src).map_err(|e| ModuleError::Frontend(path.clone(), src.clone(), e))?;
         s.push_str(&format!(
             "\npub mod {name} {{\n{}\n{}\n}}",
             u.source,
@@ -58,7 +73,37 @@ fn modules(root: &Path, g: &barrel::Graph) -> Result<String> {
     }
     Ok(s)
 }
-fn display(errors: &[Value], json: bool) {
+fn diagnostic_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "R0001" => Some("check for unterminated strings, comments, or invalid tokens"),
+        "R0002" => Some("check syntax near this token (delimiters, semicolons, or expression body syntax)"),
+        "R0003" => Some("place @budget, @noalloc, or @kernel directly on a function item"),
+        "R3001" => Some("use valid contract keys: heap, iterations, calls, io, blocking, device (e.g. @budget(heap: 0, io: false))"),
+        "R3002" => Some("use bounded, statically provable operations or move dynamic/unknown work outside the contracted function"),
+        "R3003" => Some("reduce resource usage in this function or its callees, or raise the declared @budget limit"),
+        "R4001" => Some("@kernel takes no options and requires `fn name(x: f32, y: f32) -> f32`"),
+        "R4002" => Some("use only f32 parameters, immutable let bindings, f32 literals, and arithmetic operators inside @kernel"),
+        "R4003" => Some("simplify the @kernel expression to stay within the 63-node limit"),
+        _ => None,
+    }
+}
+fn enrich_diagnostics(errors: &mut [Value], path: &Path) {
+    let file_str = path.display().to_string();
+    for e in errors {
+        if let Some(obj) = e.as_object_mut() {
+            obj.entry("file".to_owned())
+                .or_insert_with(|| json!(file_str));
+            if !obj.contains_key("hint") {
+                if let Some(code) = obj.get("code").and_then(Value::as_str) {
+                    if let Some(hint) = diagnostic_hint(code) {
+                        obj.insert("hint".to_owned(), json!(hint));
+                    }
+                }
+            }
+        }
+    }
+}
+fn display(errors: &[Value], json: bool, sources: &BTreeMap<String, String>) {
     if json {
         println!("{}", json!(errors))
     } else {
@@ -66,10 +111,65 @@ fn display(errors: &[Value], json: bool) {
             if let Some(render) = e["rendered"].as_str() {
                 eprint!("{render}")
             } else {
-                eprintln!(
-                    "{}:{} [{}] {}",
-                    e["line"], e["column"], e["code"], e["message"]
-                )
+                let code = e["code"].as_str().unwrap_or("R0100");
+                let msg = e["message"].as_str().unwrap_or("unknown error");
+                let file = e["file"].as_str();
+                let line = e["line"].as_u64().unwrap_or(1) as usize;
+                let col = e["column"].as_u64().unwrap_or(1) as usize;
+                let end_line = e["end_line"].as_u64().unwrap_or(line as u64) as usize;
+                let end_col = e["end_column"].as_u64().unwrap_or(col as u64 + 1) as usize;
+                eprintln!("error[{code}]: {msg}");
+                if let Some(f) = file {
+                    eprintln!(" --> {f}:{line}:{col}");
+                    if let Some(src) = sources.get(f) {
+                        if let Some(src_line) = src.lines().nth(line.saturating_sub(1)) {
+                            let display_line = src_line.trim_end_matches('\r');
+                            let line_no = line.to_string();
+                            let pad = " ".repeat(line_no.len());
+                            let line_chars = display_line.chars().count();
+                            let start_idx = col.saturating_sub(1).min(line_chars);
+                            let caret_len = if end_line == line && end_col > col {
+                                (end_col - col).min(line_chars.saturating_sub(start_idx).max(1))
+                            } else {
+                                1
+                            };
+                            let prefix: String = display_line
+                                .chars()
+                                .take(start_idx)
+                                .map(|c| if c == '\t' { '\t' } else { ' ' })
+                                .collect();
+                            let carets = "^".repeat(caret_len.max(1));
+                            eprintln!("{pad} |");
+                            eprintln!("{line_no} | {display_line}");
+                            eprintln!("{pad} | {prefix}{carets}");
+                        }
+                    }
+                } else {
+                    eprintln!(" --> {line}:{col}");
+                }
+                if let Some(path_arr) = e["call_path"].as_array() {
+                    let parts: Vec<String> = path_arr
+                        .iter()
+                        .filter_map(|item| {
+                            if let Some(s) = item.as_str() {
+                                Some(s.to_owned())
+                            } else if let Some(func) = item["function"].as_str() {
+                                match (item["line"].as_u64(), item["column"].as_u64()) {
+                                    (Some(l), Some(c)) => Some(format!("{func} ({l}:{c})")),
+                                    _ => Some(func.to_owned()),
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        eprintln!("  = note: call path: {}", parts.join(" -> "));
+                    }
+                }
+                if let Some(hint) = e["hint"].as_str() {
+                    eprintln!("  = hint: {hint}");
+                }
             }
         }
     }
@@ -117,7 +217,11 @@ fn run(compiler: bool) -> Result<()> {
             return Ok(());
         }
         "new" => {
-            let p = root.join(args.next().ok_or("missing project name")?);
+            let name = args.next().ok_or("missing project name")?;
+            if !valid_project_name(&name) {
+                return Err("invalid project name".into());
+            }
+            let p = root.join(&name);
             if p.exists() {
                 return Err("directory exists".into());
             }
@@ -185,7 +289,7 @@ fn run(compiler: bool) -> Result<()> {
         }
     });
     if kind.is_empty() {
-        kind = if path.ends_with("lib.rum") {
+        kind = if path.ends_with("lib.rum") || emit == "header" {
             "lib"
         } else {
             "bin"
@@ -193,11 +297,19 @@ fn run(compiler: bool) -> Result<()> {
         .into()
     }
     let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let unit = frontend(&src).map_err(|errors| {
-        display(&errors, machine);
+    let mut sources = BTreeMap::new();
+    sources.insert(path.display().to_string(), src.clone());
+    let unit = frontend(&src).map_err(|mut errors| {
+        enrich_diagnostics(&mut errors, &path);
+        display(&errors, machine, &sources);
         String::new()
     })?;
     if action == "fmt" {
+        let norm = crate::normalized(&src).map_err(|mut errors| {
+            enrich_diagnostics(&mut errors, &path);
+            display(&errors, machine, &sources);
+            String::new()
+        })?;
         let mut child = Command::new("rustfmt")
             .args(["--edition", "2021", "--config", "skip_children=true"])
             .stdin(std::process::Stdio::piped())
@@ -209,7 +321,7 @@ fn run(compiler: bool) -> Result<()> {
             .stdin
             .take()
             .unwrap()
-            .write_all(crate::normalized(&src).unwrap().as_bytes())
+            .write_all(norm.as_bytes())
             .map_err(err)?;
         let result = child.wait_with_output().map_err(err)?;
         if !result.status.success() {
@@ -217,8 +329,8 @@ fn run(compiler: bool) -> Result<()> {
         }
         let formatted = String::from_utf8(result.stdout).map_err(err)?;
         let formatted = crate::short::surface(formatted).map_err(err)?;
-        frontend(&formatted).map_err(|e| format!("{e:?}"))?;
-        return fs::write(path, formatted).map_err(err);
+        frontend(&formatted).map_err(|e| format!("formatted output failed validation: {e:?}"))?;
+        return super::check_cache::write_atomic(&path, formatted.as_bytes()).map_err(err);
     }
     let graph = if project {
         barrel::graph(&root)?
@@ -234,7 +346,16 @@ fn run(compiler: bool) -> Result<()> {
     }
     let mut code = unit.source;
     if project {
-        code.push_str(&modules(&root, &graph)?)
+        match modules(&root, &graph) {
+            Ok(dep_code) => code.push_str(&dep_code),
+            Err(ModuleError::Message(m)) => return Err(m),
+            Err(ModuleError::Frontend(dep_path, dep_src, mut errors)) => {
+                sources.insert(dep_path.display().to_string(), dep_src);
+                enrich_diagnostics(&mut errors, &dep_path);
+                display(&errors, machine, &sources);
+                return Err(String::new());
+            }
+        }
     }
     if !unit.ast.attrs.iter().any(|a| a.path().is_ident("no_std")) {
         for (name, runtime) in [
@@ -355,19 +476,14 @@ fn run(compiler: bool) -> Result<()> {
     };
     if let Some((file, digest)) = &receipt {
         if fs::read_to_string(file).as_ref().ok() == Some(digest) {
-            display(&[], machine);
+            display(&[], machine, &sources);
             return Ok(());
         }
     }
     fs::create_dir_all(&cache).map_err(err)?;
     fs::write(dir.join(".rum-build"), "").map_err(err)?;
     let input = cache.join("unit.rs");
-    let tmp = cache.join(format!("unit-{}.tmp", std::process::id()));
-    use std::io::Write;
-    fs::File::create_new(&tmp)
-        .and_then(|mut f| f.write_all(code.as_bytes()))
-        .map_err(err)?;
-    fs::rename(tmp, &input).map_err(err)?;
+    super::check_cache::write_atomic(&input, code.as_bytes()).map_err(err)?;
     let artifact = cache.join(if action == "doc" {
         "docs"
     } else if emit == "link" {
@@ -406,6 +522,8 @@ fn run(compiler: bool) -> Result<()> {
         .output()
         .map_err(|e| format!("cannot launch Rust toolchain ({e}). Source ~/.cargo/env"))?;
     let mut errors = vec![];
+    let path_str = path.to_string_lossy();
+    let orig_lines = unit.source_map.orig_line_count() as u64;
     for line in String::from_utf8_lossy(&result.stderr).lines() {
         if let Ok(d) = serde_json::from_str::<Value>(line) {
             let span = d["spans"]
@@ -413,7 +531,26 @@ fn run(compiler: bool) -> Result<()> {
                 .and_then(|s| s.iter().find(|v| v["is_primary"] == true));
             let p = span.unwrap_or(&Value::Null);
             if span.is_some() || !result.status.success() {
-                errors.push(json!({"code":d["code"]["code"].as_str().unwrap_or("R0100"),"message":d["message"],"line":p["line_start"],"column":p["column_start"],"end_line":p["line_end"],"end_column":p["column_end"],"level":d["level"],"rendered":d["rendered"],"detail":d}))
+                let mut diag = json!({
+                    "code": d["code"]["code"].as_str().unwrap_or("R0100"),
+                    "message": d["message"],
+                    "line": p["line_start"],
+                    "column": p["column_start"],
+                    "end_line": p["line_end"],
+                    "end_column": p["column_end"],
+                    "level": d["level"],
+                    "rendered": d["rendered"],
+                    "detail": d
+                });
+                if let Some(fname) = p["file_name"].as_str() {
+                    diag["file"] = json!(fname);
+                    if fname == path_str.as_ref()
+                        && p["line_start"].as_u64().is_some_and(|l| l <= orig_lines)
+                    {
+                        unit.source_map.remap_diagnostic(&mut diag);
+                    }
+                }
+                errors.push(diag);
             }
         } else {
             eprintln!("{line}")
@@ -421,8 +558,10 @@ fn run(compiler: bool) -> Result<()> {
     }
     if result.status.success() && result.stderr.is_empty() {
         if let Some((file, digest)) = receipt {
-            fs::write(file, digest).map_err(err)?
+            super::check_cache::write_atomic(&file, digest.as_bytes()).map_err(err)?
         }
+    } else if let Some((file, _)) = receipt {
+        let _ = fs::remove_file(file);
     }
     if action == "fix" && result.status.success() {
         let mut edits = vec![];
@@ -437,9 +576,18 @@ fn run(compiler: bool) -> Result<()> {
                         && span["file_name"] == path.to_string_lossy().as_ref()
                         && span["expansion"].is_null()
                     {
-                        let a = span["byte_start"].as_u64().unwrap() as usize;
-                        let b = span["byte_end"].as_u64().unwrap() as usize;
-                        if src.get(a..b).is_some_and(|s| s.trim() == "mut") {
+                        let Some(a) = span["byte_start"].as_u64().map(|v| v as usize) else {
+                            continue;
+                        };
+                        let Some(b) = span["byte_end"].as_u64().map(|v| v as usize) else {
+                            continue;
+                        };
+                        if a <= b
+                            && b <= src.len()
+                            && src.is_char_boundary(a)
+                            && src.is_char_boundary(b)
+                            && src.get(a..b).is_some_and(|s| s.trim() == "mut")
+                        {
                             edits.push((a, b))
                         }
                     }
@@ -448,20 +596,24 @@ fn run(compiler: bool) -> Result<()> {
         }
         edits.sort();
         edits.dedup();
+        if edits.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err("refusing overlapping safe-fix edits".into());
+        }
         let mut fixed = src.clone();
         for &(a, b) in edits.iter().rev() {
             fixed.replace_range(a..b, "")
         }
         if !edits.is_empty() {
+            frontend(&fixed).map_err(|_| "safe fix produced invalid Rum source".to_owned())?;
             if fs::read_to_string(&path).map_err(err)? != src {
                 return Err("input changed during analysis".into());
             }
-            fs::write(path, fixed).map_err(err)?;
+            super::check_cache::write_atomic(&path, fixed.as_bytes()).map_err(err)?;
         }
         println!("removed {} unused mut qualifiers", edits.len());
         return Ok(());
     }
-    display(&errors, machine);
+    display(&errors, machine, &sources);
     if !result.status.success() {
         return Err(String::new());
     }

@@ -289,7 +289,7 @@ fn kernel_diagnostics() {
         ("@kernel fn f(a:f32,b:f32)->f32{other(a,b)}", "R4002"),
         ("@kernel fn f(a:f32,b:f32)->f32{a+z}", "R4002"),
         ("@kernel fn f(a:i32,b:f32)->f32{b}", "R4001"),
-        ("@kernel fn f(a:f32,b:f32)->f32{let z=a; z+b}", "R4001"),
+        ("@kernel fn f(a:f32,b:f32)->f32{let mut z=a; z+b}", "R4001"),
         ("@kernel fn f(a:f32,b:f32)->f32{a+#[cfg(unix)] b}", "R4002"),
         ("@kernel unsafe fn f(a:f32,b:f32)->f32{a+b}", "R4001"),
         ("@kernel @kernel fn f(a:f32,b:f32)->f32{a+b}", "R4001"),

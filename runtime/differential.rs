@@ -1,9 +1,12 @@
 use super::compute::{dispatch, Error, Expr, Expr::*, Target};
+const MAX_NODES: usize = 63;
 const MAX_OPS: usize = 31;
 fn reference(expr: Expr<'_>, a: f32, b: f32) -> f32 {
     match expr {
         A => a,
         B => b,
+        Const(v) => v,
+        Neg(x) => -reference(*x, a, b),
         Add(l, r) => reference(*l, a, b) + reference(*r, a, b),
         Sub(l, r) => reference(*l, a, b) - reference(*r, a, b),
         Mul(l, r) => reference(*l, a, b) * reference(*r, a, b),
@@ -13,6 +16,8 @@ fn reference(expr: Expr<'_>, a: f32, b: f32) -> f32 {
 enum Spec {
     A,
     B,
+    Const(f32),
+    Neg(usize),
     Add(usize, usize),
     Sub(usize, usize),
     Mul(usize, usize),
@@ -26,6 +31,8 @@ fn with_dag<'a, R>(specs: &[Spec], built: &[&'a Expr<'a>], f: &mut impl FnMut(Ex
     let node = match specs[idx] {
         Spec::A => A,
         Spec::B => B,
+        Spec::Const(v) => Const(v),
+        Spec::Neg(x) => Neg(built[x]),
         Spec::Add(l, r) => Add(built[l], built[r]),
         Spec::Sub(l, r) => Sub(built[l], built[r]),
         Spec::Mul(l, r) => Mul(built[l], built[r]),
@@ -451,4 +458,211 @@ fn adversarial_high_register_pressure_differential() {
             }
         });
     }
+}
+
+#[test]
+fn const_and_neg_differential_and_cse_bits() {
+    let mut rng = Rng(0xc0de_babe_d00d_cafe);
+    let consts = [
+        0.0_f32,
+        -0.0_f32,
+        1.0,
+        -1.0,
+        0.5,
+        -2.5,
+        f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+    ];
+    let edge_lens = [
+        0, 1, 7, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1025,
+    ];
+    let (a_full, b_full) = make_inputs(&mut rng, 1025);
+
+    // Verify Const CSE keeps +0.0 and -0.0 distinct and Neg flips the sign bit
+    // rather than computing 0.0 - x.
+    let pos_z = Const(0.0);
+    let neg_z = Const(-0.0);
+    let sub_pos = Const(f32::from_bits(1));
+    let neg_pos_z = Neg(&pos_z);
+    let neg_neg_z = Neg(&neg_z);
+    let neg_sub = Neg(&sub_pos);
+    let neg_a = Neg(&A);
+    let neg_b = Neg(&B);
+    let neg_neg_a = Neg(&neg_a);
+    let mix1 = Add(&pos_z, &neg_z);
+    let mix2 = Sub(&neg_z, &pos_z);
+    let mix3 = Add(&Mul(&neg_a, &Const(f32::MAX)), &Neg(&Sub(&B, &neg_z)));
+    let mix4 = Add(&Add(&neg_pos_z, &neg_neg_z), &Sub(&pos_z, &neg_sub));
+    let mix5 = Mul(&Neg(&Add(&pos_z, &A)), &Sub(&neg_z, &Neg(&B)));
+    let mix6 = Sub(&Mul(&Const(f32::MIN_POSITIVE), &Const(0.5)), &neg_neg_a);
+
+    for expr in [
+        pos_z, neg_z, sub_pos, neg_pos_z, neg_neg_z, neg_sub, neg_a, neg_b, neg_neg_a, mix1, mix2,
+        mix3, mix4, mix5, mix6,
+    ] {
+        for &n in &edge_lens {
+            assert_differential(expr, &a_full[..n], &b_full[..n]);
+        }
+    }
+
+    // Explicit sign-bit flip checks on exact zero and subnormal inputs.
+    let special_a = [
+        0.0_f32,
+        -0.0_f32,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+    ];
+    let special_b = [0.0_f32; 6];
+    let mut out = [0.0_f32; 6];
+    dispatch(Target::Cpu, neg_a, &special_a, &special_b, &mut out).unwrap();
+    for (i, &x) in special_a.iter().enumerate() {
+        assert_eq!(out[i].to_bits(), x.to_bits() ^ 0x8000_0000);
+    }
+    dispatch(Target::Cpu, neg_pos_z, &special_a, &special_b, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.to_bits() == 0x8000_0000));
+    dispatch(Target::Cpu, neg_neg_z, &special_a, &special_b, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.to_bits() == 0x0000_0000));
+
+    // Confirm a 63-node unary Neg chain (62 ops + 1 leaf) succeeds and 64 nodes fail.
+    let mut neg_chain = Vec::with_capacity(MAX_NODES);
+    neg_chain.push(Spec::A);
+    for i in 0..(MAX_NODES - 1) {
+        neg_chain.push(Spec::Neg(i));
+    }
+    with_dag(&neg_chain, &[], &mut |expr| {
+        for &n in &[0, 1, 15, 16, 63, 64, 65, 257] {
+            assert_differential(expr, &a_full[..n], &b_full[..n]);
+        }
+    });
+    neg_chain.push(Spec::Neg(MAX_NODES - 1));
+    with_dag(&neg_chain, &[], &mut |expr| {
+        let mut dst = vec![123.0_f32; 16];
+        assert_eq!(
+            dispatch(Target::Cpu, expr, &a_full[..16], &b_full[..16], &mut dst),
+            Err(Error::Complexity)
+        );
+        assert!(dst.iter().all(|&v| v == 123.0));
+    });
+
+    // Randomized trees and DAGs containing Const and Neg within the 63-node cap.
+    let gen_rand_with_const_neg = |rng: &mut Rng| -> Vec<Spec> {
+        let mut specs = vec![Spec::A, Spec::B, Spec::Const(0.0), Spec::Const(-0.0)];
+        let mut sizes = vec![1usize, 1, 1, 1];
+        let steps = 4 + rng.gen_range(24);
+        for _ in 0..steps {
+            let pick = rng.gen_range(10);
+            if pick == 0 && sizes.len() < 90 {
+                let c = consts[rng.gen_range(consts.len())];
+                specs.push(Spec::Const(c));
+                sizes.push(1);
+                continue;
+            }
+            if pick <= 3 {
+                let cands: Vec<_> = (0..specs.len())
+                    .filter(|&i| 1 + sizes[i] <= MAX_NODES)
+                    .collect();
+                if cands.is_empty() {
+                    break;
+                }
+                let x = cands[rng.gen_range(cands.len())];
+                specs.push(Spec::Neg(x));
+                sizes.push(1 + sizes[x]);
+            } else {
+                let mut cands = Vec::new();
+                for i in 0..specs.len() {
+                    for j in 0..specs.len() {
+                        if 1 + sizes[i] + sizes[j] <= MAX_NODES {
+                            cands.push((i, j));
+                        }
+                    }
+                }
+                if cands.is_empty() {
+                    break;
+                }
+                let (l, r) = cands[rng.gen_range(cands.len())];
+                let node = match rng.gen_range(3) {
+                    0 => Spec::Add(l, r),
+                    1 => Spec::Sub(l, r),
+                    _ => Spec::Mul(l, r),
+                };
+                specs.push(node);
+                sizes.push(1 + sizes[l] + sizes[r]);
+            }
+        }
+        specs
+    };
+    for _ in 0..80 {
+        let specs = gen_rand_with_const_neg(&mut rng);
+        with_dag(&specs, &[], &mut |expr| {
+            for &n in &[0, 1, 15, 16, 63, 64, 65, 255, 256, 257, 1025] {
+                assert_differential(expr, &a_full[..n], &b_full[..n]);
+            }
+        });
+    }
+
+    // Adversarial high-live-set DAG combining 16 distinct 2-node Neg/Const terms
+    // with 15 binary ops => 47? Wait: use 12 distinct 2-node Neg terms (24 nodes)
+    // reused + binary ops <= 63 nodes to stress slot reuse with Neg.
+    let mut live_neg = vec![Spec::A, Spec::B, Spec::Const(0.0), Spec::Const(-0.0)];
+    let mut terms = Vec::new();
+    for i in 0..4 {
+        live_neg.push(Spec::Neg(i));
+        terms.push(live_neg.len() - 1);
+    }
+    let a_plus_b = {
+        live_neg.push(Spec::Add(0, 1));
+        live_neg.len() - 1
+    };
+    let a_sub_b = {
+        live_neg.push(Spec::Sub(0, 1));
+        live_neg.len() - 1
+    };
+    let b_sub_a = {
+        live_neg.push(Spec::Sub(1, 0));
+        live_neg.len() - 1
+    };
+    let a_mul_b = {
+        live_neg.push(Spec::Mul(0, 1));
+        live_neg.len() - 1
+    };
+    for t in [a_plus_b, a_sub_b, b_sub_a, a_mul_b] {
+        terms.push(t);
+    }
+    // Combine 8 terms left-to-right (expanded <= 24+7=31) then reuse reversed!
+    let reduce = |v: &[usize], specs: &mut Vec<Spec>, seed: usize| -> usize {
+        let mut cur = v.to_vec();
+        let mut k = seed;
+        while cur.len() > 1 {
+            let mut nxt = Vec::new();
+            for p in cur.chunks_exact(2) {
+                let node = match k % 3 {
+                    0 => Spec::Sub(p[0], p[1]),
+                    1 => Spec::Mul(p[0], p[1]),
+                    _ => Spec::Add(p[0], p[1]),
+                };
+                k += 1;
+                specs.push(node);
+                nxt.push(specs.len() - 1);
+            }
+            cur = nxt;
+        }
+        cur[0]
+    };
+    let left = reduce(&terms[..8], &mut live_neg, 0);
+    let rev = [
+        terms[7], terms[6], terms[5], terms[4], terms[3], terms[2], terms[1], terms[0],
+    ];
+    let right = reduce(&rev, &mut live_neg, 1);
+    live_neg.push(Spec::Sub(left, right));
+    with_dag(&live_neg, &[], &mut |expr| {
+        for &n in &[0, 1, 15, 16, 63, 64, 65, 257, 1025] {
+            assert_differential(expr, &a_full[..n], &b_full[..n]);
+        }
+    });
 }

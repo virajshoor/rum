@@ -56,13 +56,122 @@ fn complexity_limit() {
 }
 
 #[test]
+fn const_neg_and_error_integrity() {
+    let pos_z = Const(0.0);
+    let neg_z = Const(-0.0);
+    let max_c = Const(f32::MAX);
+    let min_pos = Const(f32::MIN_POSITIVE);
+    let sub_c = Const(f32::from_bits(1));
+    let a = [0.0, -0.0, 1.5, -2.25, f32::from_bits(1), f32::MIN_POSITIVE];
+    let b = [0.0, 0.0, -0.5, 4.0, 0.5, 0.5];
+    let mut out = [77.0; 6];
+
+    dispatch(Target::Cpu, pos_z, &a, &b, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.to_bits() == 0x0000_0000));
+    dispatch(Target::Cpu, neg_z, &a, &b, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.to_bits() == 0x8000_0000));
+    dispatch(Target::Cpu, max_c, &a, &b, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.to_bits() == f32::MAX.to_bits()));
+    dispatch(Target::Cpu, min_pos, &a, &b, &mut out).unwrap();
+    assert!(out
+        .iter()
+        .all(|v| v.to_bits() == f32::MIN_POSITIVE.to_bits()));
+    dispatch(Target::Cpu, Neg(&sub_c), &a, &b, &mut out).unwrap();
+    assert!(out.iter().all(|v| v.to_bits() == 0x8000_0001));
+    dispatch(Target::Cpu, Neg(&A), &a, &b, &mut out).unwrap();
+    for (i, &x) in a.iter().enumerate() {
+        assert_eq!(out[i].to_bits(), x.to_bits() ^ 0x8000_0000);
+    }
+
+    // Verify dst is completely untouched on every error condition.
+    let sentinel = [99.0_f32; 4];
+    out[..4].copy_from_slice(&sentinel);
+    assert_eq!(
+        dispatch(Target::Cpu, A, &a[..3], &b[..4], &mut out[..4]),
+        Err(Error::Length)
+    );
+    assert_eq!(&out[..4], &sentinel);
+
+    let one = Add(&A, &B);
+    let two = Add(&one, &one);
+    let three = Add(&two, &two);
+    let four = Add(&three, &three);
+    let five = Add(&four, &four);
+    let six = Add(&five, &five);
+    assert_eq!(
+        dispatch(Target::Cpu, six, &a[..4], &b[..4], &mut out[..4]),
+        Err(Error::Complexity)
+    );
+    assert_eq!(&out[..4], &sentinel);
+
+    let bad_wg = compute::Config {
+        allow_flush_to_zero: false,
+        max_device_bytes: None,
+        workgroup: Some(0),
+    };
+    assert_eq!(
+        compute::dispatch_with(bad_wg, Target::Metal, A, &a[..4], &b[..4], &mut out[..4]),
+        Err(Error::Capacity)
+    );
+    assert_eq!(&out[..4], &sentinel);
+
+    let bad_bytes = compute::Config {
+        allow_flush_to_zero: false,
+        max_device_bytes: Some(47),
+        workgroup: None,
+    };
+    assert_eq!(
+        compute::dispatch_with(bad_bytes, Target::Metal, A, &a[..4], &b[..4], &mut out[..4]),
+        Err(Error::Capacity)
+    );
+    assert_eq!(&out[..4], &sentinel);
+
+    #[cfg(not(all(target_os = "macos", not(rum_safe))))]
+    {
+        assert_eq!(
+            dispatch(Target::Metal, A, &a[..4], &b[..4], &mut out[..4]),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(&out[..4], &sentinel);
+    }
+
+    #[cfg(all(target_os = "macos", not(rum_safe)))]
+    {
+        let huge_wg = compute::Config {
+            allow_flush_to_zero: false,
+            max_device_bytes: None,
+            workgroup: Some(usize::MAX),
+        };
+        let r = compute::dispatch_with(huge_wg, Target::Metal, A, &a[..4], &b[..4], &mut out[..4]);
+        assert!(matches!(r, Err(Error::Capacity) | Err(Error::Unavailable)));
+        assert_eq!(&out[..4], &sentinel);
+    }
+}
+
+#[cfg(all(target_os = "macos", not(rum_safe)))]
+static METAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
 fn metal_parity() {
-    for n in [1, 31, 32, 33, 1025, 65537] {
+    #[cfg(all(target_os = "macos", not(rum_safe)))]
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let neg_z = Const(-0.0);
+    let pos_z = Const(0.0);
+    let two = Const(2.0);
+    let max_c = Const(f32::MAX);
+    let min_pos = Const(f32::MIN_POSITIVE);
+    for n in [1, 31, 32, 33, 64, 128, 256, 257, 1025, 65537] {
         let a: Vec<_> = (0..n).map(|i| i as f32 / 3.).collect();
         let b: Vec<_> = (0..n).map(|i| i as f32 / 7. - 1.).collect();
         for expr in [
             A,
             B,
+            neg_z,
+            pos_z,
+            max_c,
+            min_pos,
+            Neg(&A),
+            Add(&Mul(&two, &Neg(&B)), &A),
             Add(&A, &B),
             Mul(&A, &B),
             Sub(&Mul(&A, &B), &Add(&B, &A)),
@@ -76,9 +185,97 @@ fn metal_parity() {
                 return;
             }
             assert_eq!(result, Ok(Target::Metal));
-            assert!(cpu == gpu, "n={n} expr={expr:?}");
+            for i in 0..n {
+                assert_eq!(
+                    cpu[i].to_bits(),
+                    gpu[i].to_bits(),
+                    "n={n} i={i} expr={expr:?}"
+                );
+            }
         }
     }
+    // Check Neg sign-bit flip on exact zeros and subnormals on Metal too.
+    let edge_a = [
+        0.0_f32,
+        -0.0_f32,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::MIN_POSITIVE,
+    ];
+    let edge_b = [0.0_f32; 5];
+    let mut gpu = [0.0_f32; 5];
+    assert_eq!(
+        dispatch(Target::Metal, Neg(&A), &edge_a, &edge_b, &mut gpu),
+        Ok(Target::Metal)
+    );
+    for (i, &x) in edge_a.iter().enumerate() {
+        assert_eq!(gpu[i].to_bits(), x.to_bits() ^ 0x8000_0000);
+    }
+}
+
+#[cfg(all(target_os = "macos", not(rum_safe)))]
+#[test]
+fn metal_pipeline_cache_and_concurrent_dispatch() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let probe_a = [1.0_f32; 16];
+    let probe_b = [2.0_f32; 16];
+    let mut probe_out = [0.0_f32; 16];
+    let unique_tag = Const(12345.5);
+    let expr = Add(&Neg(&Mul(&A, &unique_tag)), &B);
+    let res = dispatch(Target::Metal, expr, &probe_a, &probe_b, &mut probe_out);
+    if res == Err(Error::Unavailable) && std::env::var_os("REQUIRE_METAL").is_none() {
+        eprintln!("Metal unavailable");
+        return;
+    }
+    assert_eq!(res, Ok(Target::Metal));
+    let (_, hits_before, misses_before) = compute::metal::cache_stats();
+    for _ in 0..5 {
+        let mut out = [0.0_f32; 16];
+        assert_eq!(
+            dispatch(Target::Metal, expr, &probe_a, &probe_b, &mut out),
+            Ok(Target::Metal)
+        );
+        assert_eq!(out, probe_out);
+    }
+    let (_, hits_after, misses_after) = compute::metal::cache_stats();
+    assert!(
+        hits_after >= hits_before + 5,
+        "expected cache hits: before={hits_before} after={hits_after}"
+    );
+    assert_eq!(
+        misses_after, misses_before,
+        "warm repeat should not recompile"
+    );
+
+    // Concurrent dispatch_async across both repeated and distinct shaders,
+    // exceeding MAX_CACHE_ENTRIES (64) to exercise bounded eviction safely.
+    let mut outputs = vec![vec![0.0_f32; 64]; 8];
+    let a: Vec<f32> = (0..64).map(|i| i as f32 + 0.25).collect();
+    let b: Vec<f32> = (0..64).map(|i| -(i as f32) * 0.5).collect();
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (t, dst) in outputs.iter_mut().enumerate() {
+            let a = &a;
+            let b = &b;
+            handles.push(s.spawn(move || {
+                for step in 0..10 {
+                    let c = Const(20000.0 + (t * 10 + step) as f32);
+                    let e = Add(&A, &Mul(&B, &c));
+                    let r = dispatch(Target::Metal, e, a, b, dst);
+                    assert_eq!(r, Ok(Target::Metal));
+                    for i in 0..a.len() {
+                        let want = a[i] + (b[i] * (20000.0 + (t * 10 + step) as f32));
+                        assert_eq!(dst[i].to_bits(), want.to_bits());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let (entries, _, _) = compute::metal::cache_stats();
+    assert!(entries <= 64, "cache exceeded bound: {entries}");
 }
 
 #[test]

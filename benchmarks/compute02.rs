@@ -9,6 +9,8 @@ fn ref_eval(expr: Expr<'_>, a: f32, b: f32) -> f32 {
     match expr {
         A => a,
         B => b,
+        Const(v) => v,
+        Neg(x) => -ref_eval(*x, a, b),
         Add(l, r) => ref_eval(*l, a, b) + ref_eval(*r, a, b),
         Sub(l, r) => ref_eval(*l, a, b) - ref_eval(*r, a, b),
         Mul(l, r) => ref_eval(*l, a, b) * ref_eval(*r, a, b),
