@@ -23,6 +23,30 @@ rum run
 
 The first build downloads the crates pinned in Cargo.lock. Use `CARGO_NET_OFFLINE=true ./scripts/bootstrap.sh` after caching them. Set PREFIX to change the installation prefix. The installed compiler still invokes rustc. Compiled native programs run independently of Rum. Bash completions are in scripts/rum.bash.
 
+## New in the 0.2 preview
+
+Write a scalar formula and apply it to whole slices. The compiler verifies the two-input kernel, generates a specialised CPU loop and builds a matching expression for Metal. Use `--safe` for a CPU-only build that forbids unsafe code in the compiled unit.
+
+```rum
+@kernel
+@noalloc
+fn energy(x: f32, y: f32) -> f32 = x * x + y * y;
+
+fn main() {
+    let mut out = [0.0; 3];
+    energy::run(&[3., 5., 8.], &[4., 12., 15.], &mut out).unwrap();
+    assert_eq!(out, [25., 169., 289.]);
+    println!("{out:?}");
+}
+```
+
+```sh
+rum run examples/kernel.rum --safe --profile performance --target native
+rum inspect kernels examples/kernel.rum
+```
+
+The output is `[25.0, 169.0, 289.0]`. See [kernel semantics](SPECIFICATION.md#pointwise-kernels) and [measurements](BENCHMARKS.md).
+
 ## Give a function a budget
 
 ```rust

@@ -1,0 +1,43 @@
+use std::{hint::black_box, time::Instant};
+
+@kernel
+fn energy(x: f32, y: f32) -> f32 {
+    (x - y) * (x + y) + x * y
+}
+
+fn main() {
+    let n = 1_048_576;
+    let a: Vec<_> = (0..n).map(|i| i as f32 / 300000.).collect();
+    let b: Vec<_> = (0..n).map(|i| i as f32 / 700000. - 1.).collect();
+    let mut out = vec![0.; n];
+    let expected: Vec<_> = a.iter().zip(&b).map(|(&x,&y)| energy(x,y)).collect();
+    let mut expr = Vec::new();
+    let mut compiled = Vec::new();
+    let mut direct = Vec::new();
+    for round in 0..18 {
+        for j in 0..3 {
+            let path = (round + j) % 3;
+            let x = black_box(&a);
+            let y = black_box(&b);
+            let dst = black_box(&mut out);
+            let start = Instant::now();
+            if path == 0 {
+                compute::dispatch(compute::Target::Cpu,black_box(energy::EXPR),x,y,dst).unwrap();
+            } else if path == 1 {
+                energy::run(x,y,dst).unwrap();
+            } else {
+                for ((&u,&v), w) in x.iter().zip(y).zip(dst) {
+                    *w = energy(u, v);
+                }
+            }
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(expected,out);
+            if round >= 3 {
+                match path {0 => expr.push(ns), 1 => compiled.push(ns), _ => direct.push(ns)}
+            }
+        }
+    }
+    println!("expression_ns {expr:?}");
+    println!("direct_ns {direct:?}");
+    println!("compiled_ns {compiled:?}");
+}

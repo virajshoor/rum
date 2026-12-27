@@ -1,5 +1,39 @@
 # Measurements
 
+## Rum 0.2 pointwise execution
+
+[All observations](benchmarks/kernel-m1.json) on Apple M1 Max, macOS 27.2.1, rustc 1.101.0. The [harness](benchmarks/kernel.rum) evaluates `(x - y) * (x + y) + x * y` on 1,048,576 f32 pairs with performance profile and native CPU targeting. The first run alternated the two paths each round with three warmups and 15 measured samples per path. Every output vector is checked against a scalar reference outside the timed region. Inputs and outputs are reused. Launch, allocation and compilation are excluded. Versions run sequentially with uncontrolled thermals and background load.
+
+| CPU path | Median ms | Sample standard deviation ms |
+|---|---:|---:|
+| 0.1 expression | 20.329 | 0.080 |
+| 0.1 expression repeat | 20.678 | 0.207 |
+| 0.2 expression | 0.505 | 0.031 |
+| 0.2 compiled kernel | 0.148 | 0.009 |
+
+The dynamic API was about 40 times faster here. The generated kernel took about one third of the new dynamic API time. These ratios compare specific implementations of one formula. Ordinary hand-written arithmetic loops in 0.1 already had access to LLVM optimisation. This experiment measures neither language-wide speedup nor a lead over other compilers. The two-path harness grew from 503,192 to 503,272 bytes.
+
+### Hand-written control
+
+The [follow-up run](benchmarks/kernel-control-m1.json) adds a direct zip loop to the same harness. It rotates three cases and otherwise uses the same procedure. This is the version now in the repository. Each cell gives median ± sample standard deviation in milliseconds.
+
+| Version | Dynamic tree | Hand-written loop | Generated kernel |
+|---|---:|---:|---:|
+| 0.1 | 20.940 ± 0.277 | 0.147 ± 0.022 | Unavailable, repeated tree 20.861 ± 0.262 |
+| 0.2 | 0.570 ± 0.053 | 0.161 ± 0.012 | 0.163 ± 0.013 |
+
+The 0.2 kernel ran close to the hand-written 0.2 loop and both had higher medians than the direct 0.1 loop in this run. The dynamic API improved by about 37× in this comparison.
+
+Run `python3 benchmarks/kernel.py` with rumc on PATH. To include the old measurement, build commit 9f854fe separately and set RUMC_01 to its rumc path. The script substitutes the equivalent runtime tree for the generated kernel on 0.1. The broader dynamic tree microbenchmark checks seven expression shapes at four sizes against an independent recursive evaluator.
+
+```sh
+rustc --edition=2021 -O benchmarks/compute02.rs -o target/compute02
+target/compute02
+```
+
+## Historical 0.1 measurements
+
+
 Apple M1 Max, 10 logical CPUs, macOS 27.2.1 arm64, rumc 0.1.0, rustc 1.101.0, Apple Clang 21.0.0, Python 3.9.6. One development-machine run. System load, clock speed and thermals were uncontrolled.
 
 ```sh

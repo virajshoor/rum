@@ -22,9 +22,9 @@ fn main() {
 }
 ```
 
-- `dispatch(target, expr, a, b, dst)` uses the default configuration. Empty arrays return Cpu. The CPU uses allocation-free slice loops for copies and simple A op B trees, and a recursive evaluator for other expressions.
+- `dispatch(target, expr, a, b, dst)` uses the default configuration. Empty arrays return Cpu. The CPU uses allocation-free slice loops for copies and simple A op B trees, and a scalar evaluator for other expressions below 16 lanes. Larger nested expressions use 64-lane tiles with 31 scratch rows (7,936 bytes of f32 payload). An ordered graph computes repeated subexpressions once per tile. Stack frames and other bookkeeping require additional space. No temporary heap array is needed. A source-level @kernel can also produce a dedicated fused CPU loop without this scratch space.
 - Explicit Metal requests accept Metal arithmetic, including flushing subnormal values to zero. A hardware probe multiplying f32::MIN_POSITIVE by 0.5 produced zero on the tested GPU. Fast math and contraction are disabled. The parity suite caught a multiply/subtract rounding difference before we disabled contraction. Exact equality on arbitrary inputs across devices is not guaranteed.
-- Auto preserves host arithmetic by default. With explicit flush permission, it attempts Metal when `operations * lanes > 8_000_000 + 3 * lanes`. This heuristic charges for pipeline setup and three transfers. It checks for a system device, available recommended working set and maximum buffer length. Auto falls back to CPU on returned errors. Explicit Metal returns errors for nonempty work if unavailable.
+- Auto preserves host arithmetic by default. With explicit flush permission, it attempts Metal when `unique_operations * lanes > 12_000_000 + 20 * lanes`. This heuristic charges for pipeline setup and three transfers. It checks for a system device, available recommended working set and maximum buffer length. Auto falls back to CPU on returned errors. Explicit Metal returns errors for nonempty work if unavailable.
 - `Config.max_device_bytes` bounds the three payloads together to the configured bytes at runtime. This excludes allocator padding, host memory, compilation, queue and driver overhead. No static proof covers compute calls. `Config.workgroup` overrides the default pipeline execution width, subject to the pipeline limit.
 - `dispatch_async(scope, target, expr, a, b, dst)` starts a scoped host thread with default configuration. Join to obtain the result. Output remains exclusively borrowed through scope exit. This adds thread overhead and allows overlap with other host work.
 
@@ -46,9 +46,20 @@ rustc --edition=2021 -O runtime/bench.rs -o /tmp/rum-compute-bench
 wc -c /tmp/rum-compute-bench
 ```
 
-The six tests passed, including 30 CPU/Metal comparisons across five expressions and six sizes. Without REQUIRE_METAL, the parity test returns early when the device is unavailable.
+All 13 tests passed, including 30 CPU/Metal comparisons across five expressions and six sizes. Without REQUIRE_METAL, the parity test returns early when the device is unavailable.
 
-### Dispatch measurements
+### Dispatch measurements for 0.2
+
+On the same M1 Max with the methodology below, the 0.2 dispatcher chose CPU for all four cases. Timings include dispatch, per-call setup and any transfers. The heuristic uses approximate M1 Max costs for setup and per-lane work. It does not predict individual runtimes on other devices.
+
+| Kernel | Lanes | CPU µs | Metal µs | Auto µs |
+|---|---:|---:|---:|---:|
+| Add | 1,024 | 0.12 [0.08, 0.12] | 955.92 [897.92, 1024.88] | 0.08 [0.08, 0.08] |
+| Tree | 1,024 | 0.88 [0.88, 0.92] | 911.33 [903.42, 938.88] | 0.83 [0.83, 0.88] |
+| Add | 1,048,576 | 145.33 [143.71, 156.21] | 2561.08 [2430.17, 3605.88] | 139.33 [133.42, 147.08] |
+| Tree | 1,048,576 | 584.75 [576.04, 597.25] | 2627.00 [2524.17, 3352.71] | 580.46 [574.17, 595.46] |
+
+### Historical dispatch measurements for 0.1
 
 Apple M1 Max, macOS 27.2.1, rustc 1.101.0. Each cell gives median [minimum, maximum] microseconds over nine calls after two warmups. Each call includes validation, setup, any transfers, synchronization and output writeback. Host vector initialization and equality checks are outside the timer. Sub-microsecond values are sensitive to timer granularity. The process reached 42,795,008 bytes maximum RSS. The harness executable occupied 532,864 bytes.
 
@@ -59,7 +70,7 @@ Apple M1 Max, macOS 27.2.1, rustc 1.101.0. Each cell gives median [minimum, maxi
 | Add | 1,048,576 | 155.38 [146.96, 171.17] | 2593.79 [2488.62, 3450.17] | CPU 140.62 [136.58, 171.12] |
 | Tree | 1,048,576 | 63725.21 [63430.58, 65645.92] | 2875.12 [2708.54, 5129.50] | Metal 2708.62 [2488.88, 4850.00] |
 
-Tree expands to 18 operations with repeated subexpressions. The GPU compiler can eliminate common subexpressions while the recursive CPU path recomputes them. This measures the current dispatch implementations. It cannot establish a GPU advantage over optimized native arithmetic.
+Tree expands to 18 operations with repeated subexpressions. The GPU compiler can eliminate common subexpressions while the recursive CPU path recomputes them. This measured the 0.1 dispatch implementations. It cannot establish a GPU advantage over optimized native arithmetic.
 
 ## CPU multiversioning and cross-compilation
 

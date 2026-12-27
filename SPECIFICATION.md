@@ -1,4 +1,4 @@
-# Rum 0.1 language specification
+# Rum 0.2 language specification
 
 ## Source and semantics
 
@@ -12,6 +12,18 @@ contracted = budget free-function
 ```
 
 The equivalent attribute spelling is specified in [Resource contracts](RESOURCE_CONTRACTS.md). Contracts bind only to top-level functions in the file being checked. Keep budget annotations on their own lines for source mapping. Macro-generated declarations are outside the language extension. Use inline modules or [Barrel packages](docs/BARREL.md). Each dependency's src/lib.rum becomes a public module under its alias, with nested dependencies inside it. Use relative module paths. Out-of-line Rust module and include paths resolve against generated files and are unsupported as a package mechanism. The names compute and simd are reserved for runtime modules in hosted programs.
+
+## Expression bodies
+
+A top-level function may replace its block with `= expression;`. For example, `fn square(x: i32) -> i32 = x * x;` returns the product. The expression has the same type and move rules as a block tail. Nested functions and methods require braces. `@noalloc` is shorthand for `@budget(heap: 0)` and uses the same conservative verifier.
+
+## Pointwise kernels
+
+`@kernel` or `#[kernel]` on a top-level hosted function declares a scalar operation and a same-named module. Give it two distinct, immutable f32 arguments and an f32 result. The body is one expression over those arguments using parentheses, addition, subtraction and multiplication. The compiler counts each input occurrence and operation once and rejects more than 63 nodes. Calls, literals, division, statements, generics, conditionally compiled bodies and unsafe functions are excluded. Diagnostics R4001, R4002 and R4003 cover declaration, expression and complexity errors respectively.
+
+For the [energy example](examples/kernel.rum), `energy(x, y)` runs one lane. `energy::run(a, b, out)` takes two shared slices and one exclusive slice. Unequal lengths return `Err(compute::Error::Length)` before any write. Success returns `Ok(compute::Target::Cpu)`. The generated loop uses O(n) time for a fixed formula, constant auxiliary space and no temporary arrays. The scalar budget applies to each scalar call. It does not certify the dispatch runtime or device memory.
+
+`energy::dispatch(target, a, b, out)` accepts Cpu, Auto or Metal from compute::Target. Auto uses the CPU to preserve subnormals. Explicit Metal opts into device floating-point behaviour. Use `energy::EXPR` with compute::dispatch_with for a device payload limit or permission to flush subnormals during automatic selection. Inspect the typed expression with `rum inspect kernels examples/kernel.rum`.
 
 ## Values
 
@@ -32,6 +44,7 @@ The hosted library is the installed Rust standard library plus Rum's compute and
 | threads.rum | Disjoint mutable chunks, scoped joins and OS thread creation |
 | checksum.rum | Linear traversal, no payload allocation, tested empty input |
 | simd.rum | Compares every prefix of an unaligned input against the portable implementation |
+| kernel.rum | Expression-bodied CPU kernel with a zero-heap scalar budget |
 | add.rum | Typed pointwise expression with automatic backend selection |
 | ffi.rum | Calls libc abs and exposes a C symbol |
 
@@ -50,4 +63,4 @@ rum inspect callgraph examples/checksum.rum
 rum analyse --contracts examples/checksum.rum
 ```
 
-fmt rewrites the chosen source using rustfmt and canonical attribute syntax. lint denies rustc warnings. fix --safe removes compiler-identified unused mut keywords on untransformed files. doc runs rustdoc on lowered code. bench runs one optimized executable and times the process. For statistical measurement use [the suite](BENCHMARKS.md). clean removes marked .rum/build artifacts and leaves package sources and locks alone. Start rum-lsp over stdio for full-text document updates, diagnostics and document symbols. Editor checks use isolated source files, so package imports may need a project CLI check.
+fmt rewrites the chosen source using rustfmt, expanding expression bodies to blocks and restoring simple Rum annotations. lint denies rustc warnings. fix --safe removes compiler-identified unused mut keywords on untransformed files. doc runs rustdoc on lowered code. bench runs one optimized executable and times the process. For statistical measurement use [the suite](BENCHMARKS.md). clean removes marked .rum/build artifacts and leaves package sources and locks alone. Start rum-lsp over stdio for full-text document updates, diagnostics and document symbols. Editor checks use isolated source files, so package imports may need a project CLI check.

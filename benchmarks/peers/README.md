@@ -1,5 +1,18 @@
 # Blood and Zerolang comparison
 
+## Rum 0.2
+
+[All samples](rum02.json) from the pinned-compiler protocol below. Both workloads passed the output checks. All medians include process startup. The small runtime differences and few workloads do not support a general ranking. Binary sizes were unchanged from the earlier run.
+
+| Operation | Rum 0.2 ms | Blood ms | Zero leaf + C ms |
+|---|---:|---:|---:|
+| 50M recurrence steps | 50.369 | 50.290 | 50.051 |
+| 2M-element f64 dot × 50 | 102.099 | 101.802 | — |
+| Warm unchanged recurrence check | 4.825 | 6.636 | — |
+| Warm unchanged dot check | 4.929 | 6.786 | — |
+
+## Rum 0.1
+
 Measured on an Apple M1 Max with macOS 27.2.1. The [baseline](baseline.json) and [pinned compiler](pinned.json) files contain all timed observations. Each cell is a median in milliseconds for 12 fresh processes after three warmups per tool, rotating order every round. Both sets include program startup and stdout. The benchmark checks each output. All passed.
 
 | Operation | Rum baseline | Blood baseline | Zero leaf + C baseline | Rum pinned | Blood repeat | Zero leaf + C repeat |
