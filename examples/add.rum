@@ -1,0 +1,7 @@
+fn main() {
+    use compute::{dispatch, Target, Expr::*};
+    let mut out = [0.0; 3];
+    let backend = dispatch(Target::Auto, Add(&A, &B), &[1.,2.,3.], &[4.,5.,6.], &mut out).unwrap();
+    assert_eq!(out, [5.,7.,9.]);
+    println!("{backend:?} {out:?}");
+}

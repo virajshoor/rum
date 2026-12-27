@@ -1,0 +1,19 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Debug)]
+struct Job<T> { id: u32, data: T }
+
+fn main() -> Result<(), &'static str> {
+    let job = Job { id: 7, data: vec![9, 1, 4] };
+    let mut queue = VecDeque::from([job]);
+    let mut results = HashMap::new();
+    let mut seen = HashSet::new();
+    while let Some(mut j) = queue.pop_front() {
+        if seen.insert(j.id) {
+            j.data.sort_unstable();
+            results.insert(j.id, j.data);
+        }
+    }
+    assert_eq!(results.get(&7).ok_or("missing job")?, &[1, 4, 9]);
+    Ok(())
+}

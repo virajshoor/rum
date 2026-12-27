@@ -1,0 +1,9 @@
+fn main() {
+    let mut data = [0u32; 256];
+    std::thread::scope(|scope| {
+        for part in data.chunks_mut(64) {
+            scope.spawn(move || part.fill(7));
+        }
+    });
+    assert_eq!(data.iter().sum::<u32>(), 1792);
+}

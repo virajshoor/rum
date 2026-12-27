@@ -1,0 +1,16 @@
+use std::{hint::black_box, time::Instant};
+fn main() {
+    let input: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
+    for (name, f) in [("baseline", simd::portable as fn(&[u8])->u64), ("auto", simd::checksum)] {
+        let mut times = Vec::new();
+        for round in 0..23 {
+            let t = Instant::now();
+            let result = black_box(f)(black_box(&input));
+            let elapsed = t.elapsed().as_nanos();
+            assert_eq!(result, 133693440);
+            if round >= 2 { times.push(elapsed); }
+        }
+        times.sort_unstable();
+        println!("{name}: median {} ns, range {}..{}", times[10], times[0], times[20]);
+    }
+}

@@ -1,0 +1,15 @@
+struct Packet(Vec<u8>);
+impl Drop for Packet {
+    fn drop(&mut self) {
+        println!("releasing {} bytes", self.0.len());
+    }
+}
+fn consume(p: Packet) {
+    assert_eq!(p.0, [1, 2, 3]);
+}
+fn main() {
+    let mut packet = Packet(vec![1, 2]);
+    let data = &mut packet.0;
+    data.push(3);
+    consume(packet);
+}

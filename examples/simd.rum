@@ -1,0 +1,7 @@
+fn main() {
+    let v: Vec<u8> = (0..=255).cycle().take(4097).collect();
+    for i in 1..=v.len() {
+        assert_eq!(simd::checksum(&v[1..i]), simd::portable(&v[1..i]));
+    }
+    println!("{}", simd::checksum(&v));
+}

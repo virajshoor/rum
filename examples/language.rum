@@ -1,0 +1,22 @@
+trait Score {
+    fn score(&self) -> u32;
+}
+enum Event {
+    Hit(u32),
+    Miss,
+}
+impl Score for Event {
+    fn score(&self) -> u32 {
+        match self {
+            Event::Hit(n) => *n,
+            Event::Miss => 0,
+        }
+    }
+}
+fn total<T: Score>(events: &[T]) -> u32 {
+    events.iter().map(|e| e.score()).sum()
+}
+fn main() {
+    let events = [Event::Hit(3), Event::Miss, Event::Hit(4)];
+    assert_eq!(total(&events), 7);
+}
